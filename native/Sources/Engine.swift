@@ -7,12 +7,13 @@ final class EngineProcess {
 
     /// `onLine` and `onExit` are delivered on the main queue; `onExit` comes only after
     /// stdout hit EOF, so every line the engine flushed is seen before the exit.
-    init(executable: URL, arguments: [String], inputLimit: Int, onStall: @escaping () -> Void,
+    init(executable: URL, arguments: [String], environment: [String: String], inputLimit: Int, onStall: @escaping () -> Void,
          onLine: @escaping (Data) -> Void, onExit: @escaping (Int32) -> Void) throws {
         let stdinPipe = Pipe()
         let stdoutPipe = Pipe()
         process.executableURL = executable
         process.arguments = arguments
+        process.environment = environment
         process.currentDirectoryURL = executable.deletingLastPathComponent()
         process.standardInput = stdinPipe
         process.standardOutput = stdoutPipe

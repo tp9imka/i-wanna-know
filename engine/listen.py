@@ -4,6 +4,7 @@ from collections import deque
 from contextlib import ExitStack
 import fcntl
 import json
+import os
 import struct
 import termios
 import sys
@@ -11,7 +12,7 @@ import sys
 import numpy as np
 
 import speaker_turns
-from models import FRAME, RATE, LANGUAGES, Interpreter, Speakers, SpeechDetector
+from models import FRAME, RATE, LANGUAGES, Interpreter, Speakers, SpeechDetector, vocabulary_prompt
 
 FRAME_MS = FRAME * 1000 // RATE
 PRE_ROLL = 8
@@ -21,6 +22,9 @@ MAX_FRAMES = 375
 FIRST_PREVIEW = 48
 NEXT_PREVIEW = 64
 MAX_PREVIEW_BACKLOG = RATE * 2 // 2  # half a second of PCM16
+# Low power: preview only when caught up; past this, finals skip the original-script pass.
+LOW_POWER_PREVIEW_BACKLOG = RATE * 2 // 4
+LOW_POWER_ORIGINAL_BACKLOG = MAX_PREVIEW_BACKLOG
 
 
 def emit(event):
@@ -62,23 +66,30 @@ def phrases(stream, is_speech):
         yield position - len(frames), position - quiet, np.concatenate(frames), True
 
 
-def should_decode(stream, final):
+def should_decode(stream, final, limit=MAX_PREVIEW_BACKLOG):
     if final:
         return True
     try:
         queued, = struct.unpack("i", fcntl.ioctl(stream.fileno(), termios.FIONREAD, bytes(4)))
     except OSError:
         return True
-    return queued < MAX_PREVIEW_BACKLOG
+    return queued < limit
 
 
-def transcribe(interpreter, events, speakers=None):
+def transcribe(interpreter, events, speakers=None, low_power=False, stream=None):
+    stream = stream or sys.stdin.buffer
+    preview_limit = LOW_POWER_PREVIEW_BACKLOG if low_power else MAX_PREVIEW_BACKLOG
+    late = (lambda: not should_decode(stream, False, LOW_POWER_ORIGINAL_BACKLOG)) if low_power else (lambda: False)
     for start, end, audio, final, label in events:
-        if not should_decode(sys.stdin.buffer, final):
+        if not should_decode(stream, final, preview_limit):
             continue
-        for language, original, english, complete in interpreter.recognize(audio, final):
+        for language, original, english, complete in interpreter.recognize(audio, final, late):
             segment = dict(type="segment", id=str(start), startMs=start, endMs=end,
-                           language=language, original=original, english=english, final=complete)
+                           language=language, original=original or "", english=english, final=complete)
+            if interpreter.confidence is not None:
+                segment["confidence"] = interpreter.confidence
+            if original is None:
+                segment["originalSkipped"] = True
             if speakers and complete:
                 label = speakers.label(audio)
             if label:
@@ -87,6 +98,13 @@ def transcribe(interpreter, events, speakers=None):
 
 
 def listen(args):
+    # Text never travels in argv; drop it so child processes don't inherit it.
+    vocabulary = os.environ.pop("IWK_VOCABULARY", None)
+    try:
+        vocabulary = vocabulary_prompt(vocabulary)
+    except ValueError:
+        print("Ignored custom vocabulary: longer than 256 characters.", file=sys.stderr)
+        vocabulary = None
     streaming = args.speakers and speaker_turns.available()
     with ExitStack() as stack:
         process = None
@@ -95,7 +113,7 @@ def listen(args):
                 process = stack.enter_context(speaker_turns.open_sortformer())
             except (OSError, ValueError, RuntimeError):
                 print("Using WeSpeaker. Check engine/setup-speakers.", file=sys.stderr)
-        interpreter = Interpreter(args.language)
+        interpreter = Interpreter(args.language, args.low_power, vocabulary)
         if process:
             events = speaker_turns.turns(speaker_turns.frames(sys.stdin.buffer, process))
             speakers = None
@@ -105,13 +123,14 @@ def listen(args):
             events = ((start * FRAME_MS, end * FRAME_MS, audio, final, None)
                       for start, end, audio, final in phrases(sys.stdin.buffer, detector))
         emit({"type": "ready"})
-        transcribe(interpreter, events, speakers)
+        transcribe(interpreter, events, speakers, args.low_power)
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("--language", choices=("auto", *LANGUAGES), default="auto")
     parser.add_argument("--speakers", action="store_true")
+    parser.add_argument("--low-power", action="store_true")
     try:
         listen(parser.parse_args())
     except BrokenPipeError:

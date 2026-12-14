@@ -1,0 +1,10 @@
+#!/bin/sh
+set -eu
+cd "$(dirname "$0")"
+export HF_HUB_OFFLINE=1 HF_HUB_DISABLE_TELEMETRY=1 TRANSFORMERS_OFFLINE=1 TRANSFORMERS_VERBOSITY=error \
+    TOKENIZERS_PARALLELISM=false PYTHONDONTWRITEBYTECODE=1
+if [ ! -x .venv/bin/python ] || [ ! -f model/model.safetensors ]; then
+    echo '{"error":"Run insights/setup to install the local analysis model."}'
+    exit 1
+fi
+exec .venv/bin/python -I insights.py 2>/dev/null

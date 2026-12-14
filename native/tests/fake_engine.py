@@ -5,7 +5,8 @@
 --language ml => says ready, then never reads stdin (stalled engine).
 otherwise    => partial then final update of segment "s1", a "last" segment on stdin EOF,
                 and a "stale" segment if killed with SIGTERM.
-Records args and every received PCM byte under $FAKE_ENGINE_LOG.
+--low-power => finals carry originalSkipped with an empty original.
+Records args, the vocabulary env var and every received PCM byte under $FAKE_ENGINE_LOG.
 """
 import json, os, signal, sys, time
 
@@ -15,14 +16,19 @@ args = sys.argv[1:]
 language = args[args.index("--language") + 1]
 with open(os.path.join(log_dir, f"{pid}.args.json"), "w") as f:
     json.dump(args, f)
+with open(os.path.join(log_dir, f"{pid}.env.json"), "w") as f:
+    json.dump({"vocabulary": os.environ.get("IWK_VOCABULARY")}, f)
+low_power = "--low-power" in args
 
 def send(obj):
     sys.stdout.write(json.dumps(obj, ensure_ascii=False) + "\n")
     sys.stdout.flush()
 
 def segment(id, english, final, start=0):
+    skipped = low_power and final
     send({"type": "segment", "id": id, "startMs": start, "endMs": start + 900, "language": "hi",
-          "original": "नमस्ते", "english": english, "final": final, "speaker": "S1"})
+          "original": "" if skipped else "नमस्ते", "english": english, "final": final, "speaker": "S1",
+          **({"originalSkipped": True} if skipped else {})})
 
 if language == "te":
     send({"type": "error", "message": "model missing"})

@@ -67,6 +67,19 @@ FAKE_EMPTY_ENGINE = textwrap.dedent(
     """
 )
 
+FAKE_LOW_POWER_ENGINE = textwrap.dedent(
+    f"""\
+    #!{sys.executable}
+    import json, sys
+    print(json.dumps({{"type": "ready", "args": sys.argv[1:]}}), flush=True)
+    sys.stdin.buffer.read()
+    low = "--low-power" in sys.argv
+    base = {{"type": "segment", "startMs": 0, "endMs": 100, "language": "hi", "english": "hi", "final": True}}
+    print(json.dumps(dict(base, id="a", original="" if low else "{SECRET}", **({{"originalSkipped": True}} if low else {{}}))), flush=True)
+    print(json.dumps(dict(base, id="b", original="{SECRET}")), flush=True)
+    """
+)
+
 
 def write_wav(path: Path, *, rate: int = 16000, seconds: float = 0.5) -> None:
     frames = bytes([0, 0]) * int(rate * seconds)  # one silent PCM16 frame each
@@ -105,7 +118,7 @@ class ReplaySmokeTest(unittest.TestCase):
             self.assertNotIn(SECRET, proc.stderr)
             report = json.loads(proc.stdout)
             self.assertTrue(report["ok"])
-            self.assertEqual(report["counts"], {"segments": 5, "final": 5, "interim": 0, "errors": 0})
+            self.assertEqual(report["counts"], {"segments": 5, "final": 5, "interim": 0, "errors": 0, "originalSkipped": 0})
             self.assertAlmostEqual(report["audioSeconds"], 0.5, places=3)
             self.assertIsNotNone(report["warmupMs"])
             self.assertGreater(report["wallTimeS"], 0)
@@ -162,6 +175,21 @@ class ReplaySmokeTest(unittest.TestCase):
             self.assertNotEqual(proc.returncode, 0)
             self.assertNotIn(SECRET, proc.stderr + proc.stdout)
             self.assertIn("malformed JSON", proc.stderr)
+
+    def test_low_power_flag_and_skipped_originals_counted(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            engine = write_engine(tmp / "fake-low", FAKE_LOW_POWER_ENGINE)
+            wav = tmp / "silence.wav"
+            write_wav(wav, seconds=0.2)
+            for flags, skipped in (([], 0), (["--low-power"], 1)):
+                proc = self.run_replay(str(wav), "--fast", "--engine", str(engine), *flags)
+                self.assertEqual(proc.returncode, 0, proc.stderr)
+                self.assertNotIn(SECRET, proc.stdout + proc.stderr)
+                report = json.loads(proc.stdout)
+                self.assertEqual(report["lowPower"], bool(flags))
+                self.assertEqual(report["counts"]["originalSkipped"], skipped)
+                self.assertEqual(report["counts"]["final"], 2)
 
     def test_wrong_sample_rate_rejected_before_launch(self) -> None:
         with tempfile.TemporaryDirectory() as td:

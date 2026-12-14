@@ -17,6 +17,12 @@ let speakerPauseSilence = Data(count: 32000 * 2)
 let maxSpeakerNames = 32
 let maxSpeakerIdLength = 96
 let maxSpeakerNameLength = 48
+/// Custom vocabulary limit (UTF-16 units). The engine re-checks it.
+let maxVocabularyLength = 256
+let maxDeviceIdLength = 256
+let overlayFontRange = 14.0...32.0
+let overlayOpacityRange = 0.5...1.0
+let overlayLinesRange = 1...6
 
 struct Segment {
     let id: String
@@ -27,6 +33,9 @@ struct Segment {
     let english: String
     let final: Bool
     let speaker: String?
+    /// The engine skipped the original-script pass to catch up (low power).
+    let originalSkipped: Bool
+    let confidence: Double?
 
     init?(_ o: [String: Any]) {
         guard let id = o["id"] as? String, !id.isEmpty,
@@ -37,12 +46,16 @@ struct Segment {
         (self.id, self.startMs, self.endMs, self.language) = (id, startMs, endMs, language)
         (self.original, self.english, self.final) = (original, english, final)
         speaker = o["speaker"] as? String
+        confidence = o["confidence"] as? Double
+        originalSkipped = (o["originalSkipped"] as? Bool) == true
     }
 
     var json: [String: Any] {
         var o: [String: Any] = ["type": "segment", "id": id, "startMs": startMs, "endMs": endMs,
                                 "language": language, "original": original, "english": english, "final": final]
         if let speaker { o["speaker"] = speaker }
+        if let confidence, (0...1).contains(confidence) { o["confidence"] = confidence }
+        if originalSkipped { o["originalSkipped"] = true }
         return o
     }
 }
@@ -52,7 +65,7 @@ struct Segment {
 /// dropped when it no longer matches, so a previous session can never touch the current one.
 final class Controller {
     private let engineURL: URL
-    private let makeCapture: () -> CaptureSource
+    private let makeCapture: (String) -> CaptureSource
     private let authorize: (@escaping (Bool) -> Void) -> Void
     let overlay: Overlay?
 
@@ -62,6 +75,11 @@ final class Controller {
     private var language = "auto"
     private(set) var hideEnglish = true
     private var speakers = false
+    private var lowPower = false
+    /// Passed to the engine through its environment, never argv. Memory only, never logged.
+    private var vocabulary = ""
+    /// Core Audio device UID; empty means the system default input.
+    private var deviceId = ""
     /// Display names for speaker ids. Memory only; dropped with the transcript.
     private var speakerNames: [String: String] = [:]
     /// Clear events emitted so far. BB tags names with it, so names for an older transcript are ignored.
@@ -73,7 +91,7 @@ final class Controller {
     private var draining = false
     private var capture: CaptureSource?
 
-    init(engineURL: URL, makeCapture: @escaping () -> CaptureSource,
+    init(engineURL: URL, makeCapture: @escaping (String) -> CaptureSource,
          authorize: @escaping (@escaping (Bool) -> Void) -> Void, overlay: Overlay?) {
         self.engineURL = engineURL
         self.makeCapture = makeCapture
@@ -94,7 +112,17 @@ final class Controller {
         case "start":
             apply(o)
             start()
-        case "configure": apply(o); render()
+        case "configure":
+            let previous = deviceId
+            apply(o)
+            if deviceId != previous, capture != nil, status == .listening {
+                stopCapture()
+                setStatus(.starting)
+                beginCapture()
+            }
+            render()
+        case "devices":
+            emit(["type": "devices", "devices": inputDevices().map { ["id": $0.uid, "name": $0.name] }])
         case "stop": stop()
         case "pause": pause()
         case "resume": resume()
@@ -115,6 +143,33 @@ final class Controller {
         }
         if let value = o["hideEnglish"] as? Bool { hideEnglish = value }
         if let value = o["speakers"] as? Bool { speakers = value }
+        if let value = o["lowPower"] as? Bool { lowPower = value }
+        if let value = o["vocabulary"] {
+            if let text = value as? String, text.utf16.count <= maxVocabularyLength { vocabulary = text }
+            else { log("ignored invalid vocabulary") }
+        }
+        if let value = o["deviceId"] {
+            if let id = value as? String, id.utf16.count <= maxDeviceIdLength { deviceId = id }
+            else { log("ignored invalid deviceId") }
+        }
+        var style = overlay?.style ?? OverlayStyle()
+        if let value = o["overlayFont"] {
+            if let n = number(value), overlayFontRange.contains(n) { style.font = n } else { log("ignored invalid overlayFont") }
+        }
+        if let value = o["overlayOpacity"] {
+            if let n = number(value), overlayOpacityRange.contains(n) { style.opacity = n } else { log("ignored invalid overlayOpacity") }
+        }
+        if let value = o["overlayLines"] {
+            if let n = number(value), n.rounded() == n, let lines = Int(exactly: n), overlayLinesRange.contains(lines) { style.lines = lines }
+            else { log("ignored invalid overlayLines") }
+        }
+        overlay?.style = style
+    }
+
+    /// JSON numbers only: JSONSerialization also bridges true/false to NSNumber.
+    private func number(_ value: Any) -> Double? {
+        guard let n = value as? NSNumber, CFGetTypeID(n) != CFBooleanGetTypeID(), n.doubleValue.isFinite else { return nil }
+        return n.doubleValue
     }
 
     private func clearTranscript() {
@@ -150,9 +205,12 @@ final class Controller {
         setStatus(.starting)
         var arguments = ["--language", language]
         if speakers { arguments.append("--speakers") }
+        if lowPower { arguments.append("--low-power") }
+        var environment = ProcessInfo.processInfo.environment
+        environment["IWK_VOCABULARY"] = vocabulary.isEmpty ? nil : vocabulary
         do {
             engine = try EngineProcess(
-                executable: engineURL, arguments: arguments,
+                executable: engineURL, arguments: arguments, environment: environment,
                 inputLimit: maxQueuedAudioSeconds * 32000,
                 onStall: { [weak self] in
                     guard let self, current == session, engine != nil else { return }
@@ -181,8 +239,10 @@ final class Controller {
     }
 
     /// Global shortcut: stop a running session (also while paused), otherwise start one.
+    /// Ignored while the last caption is finishing, so BB sees the final stopped state first.
     func toggleCapture() {
-        if [.starting, .listening, .paused].contains(status), !draining { stop() } else { start() }
+        guard !draining else { return }
+        if [.starting, .listening, .paused].contains(status) { stop() } else { start() }
     }
 
     func pause() {
@@ -259,7 +319,7 @@ final class Controller {
                 fail("Microphone access denied. Check BB or I Wanna Know in System Settings > Privacy & Security > Microphone.")
                 return
             }
-            let source = makeCapture()
+            let source = makeCapture(deviceId)
             let input = engine.input
             do {
                 try source.start(

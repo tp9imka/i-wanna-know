@@ -1,4 +1,7 @@
-import { saveTranscript } from "./src/archive.ts";
+import { existsSync } from "node:fs";
+import { Analysis } from "./src/analysis.ts";
+import { exportTranscript } from "./src/export.ts";
+import { saveTranscript, listHistory, readHistory, reviseHistory } from "./src/archive.ts";
 import { basename, dirname, isAbsolute, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import type { BbPluginApi } from "@get-bb/plugin-sdk";
@@ -19,6 +22,12 @@ const spawnHelper: SpawnHelper = (path) =>
 
 export default async function plugin(bb: BbPluginApi) {
   const settings = bb.settings.define({
+    autoSave: {
+      type: "boolean",
+      label: "Save transcripts when listening stops",
+      description: "Save finished captions on stop, error or an active reload, including hidden English, in ~/I wanna know/Transcripts. Reload after changing.",
+      default: false,
+    },
     nativeHelperPath: {
       type: "string",
       label: "Native helper path",
@@ -27,17 +36,34 @@ export default async function plugin(bb: BbPluginApi) {
       experimental_schema: z.string().refine((value) => value === "" || isAbsolute(value), "Use an absolute executable path."),
     },
   });
-  const { nativeHelperPath } = await settings.get();
-  const interpreter = new Interpreter(nativePath(nativeHelperPath), spawnHelper, () =>
+  const { nativeHelperPath, autoSave } = await settings.get();
+  const executable = nativePath(nativeHelperPath);
+  const insights = resolve(dirname(executable), "../../../../../insights");
+  const analysisReady = ["run", ".venv/bin/python", "model/model.safetensors", "model/chat_template.jinja"]
+    .every(path => existsSync(resolve(insights, path)));
+  const analysis = new Analysis(resolve(insights, "run"), spawnHelper);
+  const interpreter = new Interpreter(executable, spawnHelper, () =>
     bb.rpc.experimental_invalidate([STATE]),
+    autoSave ? (session) => saveTranscript(session, session.generation) : undefined,
   );
   bb.rpc.register(rpcContract, {
-    snapshot: async () => interpreter.snapshot(),
+    snapshot: async () => ({ ...interpreter.snapshot(), analysisReady }),
     command: async (command) => interpreter.command(command),
-    saveTranscript: async ({ generation }) => saveTranscript(interpreter.snapshot(), generation),
+    saveTranscript: async ({ generation }) => saveTranscript(interpreter.complete(), generation),
+    history: async ({ query }) => listHistory(query),
+    readHistory: async ({ id }) => readHistory(id),
+    reviseHistory: async ({ id, revision, edits }) => reviseHistory(id, revision, edits),
+    fullExport: async ({ generation, format, view, hideEnglish }) => {
+      const current = interpreter.complete();
+      if (current.generation !== generation || current.finishing) throw new Error("Session changed.");
+      return exportTranscript(format, current.segments, hideEnglish, view, current.speakerNames);
+    },
+    analyze: async (request, context) => analysisReady
+      ? analysis.run(request, () => interpreter.complete(), context.experimental_signal)
+      : "Install the local model with insights/setup and reload.",
     reconnect: async () => interpreter.launch(),
   }, { experimental_discoverable: false });
-  bb.onDispose(() => interpreter.dispose());
+  bb.onDispose(() => { analysis.close(); return interpreter.dispose(); });
   bb.background.service("native-helper", {
     start(signal) {
       if (signal.aborted) return;

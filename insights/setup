@@ -1,0 +1,6 @@
+#!/bin/sh
+set -eu
+cd "$(dirname "$0")"
+uv venv --allow-existing --python python3.12 .venv
+uv pip install --python .venv/bin/python --compile-bytecode -r requirements.txt
+.venv/bin/python fetch_model.py

@@ -16,7 +16,7 @@ app.setActivationPolicy(.accessory)
 
 let controller = Controller(
     engineURL: root.appendingPathComponent("engine/run"),
-    makeCapture: { testAudio.map { SyntheticCapture(mode: $0) as CaptureSource } ?? MicCapture() },
+    makeCapture: { deviceId in testAudio.map { SyntheticCapture(mode: $0) as CaptureSource } ?? MicCapture(deviceId: deviceId) },
     authorize: headless ? { $0(true) } : MicCapture.authorize,
     overlay: Overlay(canShow: !headless))
 

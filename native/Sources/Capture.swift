@@ -1,4 +1,43 @@
 import AVFoundation
+import CoreAudio
+
+struct InputDevice {
+    let id: AudioDeviceID
+    /// Stable across reboots and reconnects, unlike `id`.
+    let uid: String
+    let name: String
+}
+
+/// Audio devices that have input streams. Listing needs no microphone permission.
+func inputDevices() -> [InputDevice] {
+    let system = AudioObjectID(kAudioObjectSystemObject)
+    var address = AudioObjectPropertyAddress(mSelector: kAudioHardwarePropertyDevices,
+                                             mScope: kAudioObjectPropertyScopeGlobal,
+                                             mElement: kAudioObjectPropertyElementMain)
+    var size: UInt32 = 0
+    guard AudioObjectGetPropertyDataSize(system, &address, 0, nil, &size) == noErr else { return [] }
+    var ids = [AudioDeviceID](repeating: 0, count: Int(size) / MemoryLayout<AudioDeviceID>.size)
+    guard AudioObjectGetPropertyData(system, &address, 0, nil, &size, &ids) == noErr else { return [] }
+    return ids.compactMap { id in
+        var streams = AudioObjectPropertyAddress(mSelector: kAudioDevicePropertyStreams,
+                                                 mScope: kAudioDevicePropertyScopeInput,
+                                                 mElement: kAudioObjectPropertyElementMain)
+        var bytes: UInt32 = 0
+        guard AudioObjectGetPropertyDataSize(id, &streams, 0, nil, &bytes) == noErr, bytes > 0,
+              let uid = stringProperty(id, kAudioDevicePropertyDeviceUID),
+              let name = stringProperty(id, kAudioObjectPropertyName) else { return nil }
+        return InputDevice(id: id, uid: uid, name: name)
+    }
+}
+
+private func stringProperty(_ id: AudioObjectID, _ selector: AudioObjectPropertySelector) -> String? {
+    var address = AudioObjectPropertyAddress(mSelector: selector, mScope: kAudioObjectPropertyScopeGlobal,
+                                             mElement: kAudioObjectPropertyElementMain)
+    var value: Unmanaged<CFString>?
+    var size = UInt32(MemoryLayout<Unmanaged<CFString>?>.size)
+    guard AudioObjectGetPropertyData(id, &address, 0, nil, &size, &value) == noErr, let value else { return nil }
+    return value.takeRetainedValue() as String
+}
 
 struct CaptureError: LocalizedError {
     let errorDescription: String?
@@ -15,7 +54,11 @@ protocol CaptureSource: AnyObject {
 let pcmFormat = AVAudioFormat(commonFormat: .pcmFormatInt16, sampleRate: 16000, channels: 1, interleaved: true)!
 
 final class MicCapture: CaptureSource {
+    /// Core Audio device UID; empty means the system default input.
+    private let deviceId: String
     private var engine: AVAudioEngine?
+
+    init(deviceId: String) { self.deviceId = deviceId }
     private var observer: NSObjectProtocol?
 
     /// Calls back on the main queue.
@@ -32,6 +75,17 @@ final class MicCapture: CaptureSource {
         // A fresh engine per start picks up the current default input device.
         let engine = AVAudioEngine()
         let input = engine.inputNode
+        if !deviceId.isEmpty {
+            guard var device = inputDevices().first(where: { $0.uid == deviceId })?.id else {
+                throw CaptureError("The selected microphone is not connected. Choose another microphone or the default.")
+            }
+            // Must happen before the input format is read.
+            guard let unit = input.audioUnit,
+                  AudioUnitSetProperty(unit, kAudioOutputUnitProperty_CurrentDevice, kAudioUnitScope_Global, 0,
+                                       &device, UInt32(MemoryLayout<AudioDeviceID>.size)) == noErr else {
+                throw CaptureError("The selected microphone could not be used. Choose another microphone or the default.")
+            }
+        }
         let inFormat = input.outputFormat(forBus: 0)
         guard inFormat.sampleRate > 0, inFormat.channelCount > 0 else {
             throw CaptureError("No microphone input device is available.")

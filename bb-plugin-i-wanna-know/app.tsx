@@ -14,6 +14,14 @@ function Page() {
   const { data, error } = experimental_useRpcQuery({ contract: rpcContract, method: "snapshot", input: null });
   const connection = useRealtimeConnectionState();
   return <InterpreterPage snapshot={data} connectionError={Boolean(error) || connection === "reconnecting"}
+    catchUp={generation => rpc.call("analyze", { ids: [], mode: "catchup", question: "", generation })}
+    api={{
+      list: query => rpc.call("history", { query }),
+      read: id => rpc.call("readHistory", { id }),
+      revise: (id, revision, edits) => rpc.call("reviseHistory", { id, revision, edits }),
+      analyze: (ids, mode, question) => rpc.call("analyze", { ids, mode, question }),
+    }}
+    fullExport={(generation, format, view, hideEnglish) => rpc.call("fullExport", { generation, format, view, hideEnglish })}
     save={(generation) => rpc.call("saveTranscript", { generation })}
     send={(command) => rpc.call("command", command)} reconnect={() => rpc.call("reconnect", null)} />;
 }

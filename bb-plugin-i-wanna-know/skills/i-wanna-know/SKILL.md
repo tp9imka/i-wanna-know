@@ -11,4 +11,8 @@ Hide English-only speech filters English source rows. Translation remains visibl
 
 Click a speaker label in the transcript to name that speaker for the current session, or restore the original label. The name applies to all rows of that speaker, search, copy, exports and the compact captions. Clear, a new session or a plugin reload resets names. Saved files retain them.
 
-After stopping, Save full transcript writes a dated Markdown file with all retained, finished bilingual captions, including hidden English, in `~/I wanna know/Transcripts` on the Mac running BB. Save partial transcript means that earlier captions or drafts are missing. Only save when explicitly requested. No automatic vault writes.
+After stopping, Save full transcript writes a dated Markdown file with all finished captions and bookmarks, including hidden English, in `~/I wanna know/Transcripts` on the Mac running BB. Save partial transcript means that the session ended with an error, drafts remain or low power skipped originals. Autosave on stop is off by default. Only save when explicitly requested. No automatic vault writes.
+
+Open History to search by text, speaker, day or bookmarks. Correct edits speaker assignments and text. Save as new copy keeps earlier versions. Older files are read only. Do not read or change saved conversations without a user request.
+
+With insights/setup installed, Catch me up summarizes recent captions. History offers Summary, Decisions, Topics, questions and a Daily digest for a selected day. These run locally on request. Long inputs are sampled. Check the source lines and coverage before relying on an answer.

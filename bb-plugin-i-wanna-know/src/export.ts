@@ -13,7 +13,7 @@ export function timecode(ms: number, precision: "s" | "ms" = "s") {
   return precision === "ms" ? `${timestamp}.${String(Math.floor(ms) % 1000).padStart(3, "0")}` : timestamp;
 }
 
-const markdown = (text: string) => text.replace(/[\\`*_{}\[\]<>()#+.!|~>-]/g, "\\$&");
+export const markdown = (text: string) => text.replace(/[\\`*_{}\[\]<>()#+.!|~>-]/g, "\\$&");
 const caption = (text: string) => text.replace(/[\r\n]+/g, "\n").replace(/[&<>]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;" })[c] ?? c).trim();
 
 export function exportTranscript(format: Format, segments: readonly Segment[], hideEnglish: boolean, view: CaptionView = "bilingual", names: SpeakerNames = {}): string {

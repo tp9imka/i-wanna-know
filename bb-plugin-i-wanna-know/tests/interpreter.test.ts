@@ -56,6 +56,8 @@ test("BB background lifecycle uses the executable idle, sends exact commands, an
   assert.equal(listening.generation, 1);
   assert.equal((await command({ cmd: "start" }) as { ok: boolean }).ok, false);
 
+  assert.deepEqual(await command({ cmd: "bookmark", id: "cap-1", generation: 1, marked: true }), { ok: true });
+  assert.deepEqual((await read()).bookmarks, ["cap-1"]);
   const rename = (name: string, extra = {}) =>
     command({ cmd: "renameSpeaker", speaker: "Speaker 1", name, generation: 1, ...extra }) as Promise<{ ok: boolean; message?: string }>;
   const tooLong = await rename("Secret " + "x".repeat(48));
@@ -90,6 +92,11 @@ test("BB background lifecycle uses the executable idle, sends exact commands, an
     assert.ok(saved.ok);
     const path = join(directory, saved.message.replace(/^Saved ~\//, ""));
     assert.match(await readFile(path, "utf8"), /Asha/);
+    const list = await harness.behavior.callRpc("history", { query: "asha" }) as { items: { id: string; bookmarks: number }[] };
+    assert.equal(list.items.length, 1);
+    assert.equal(list.items[0].bookmarks, 1);
+    const doc = await harness.behavior.callRpc("readHistory", { id: list.items[0].id }) as { rows: { speaker: string }[] };
+    assert.equal(doc.rows[0].speaker, "Asha");
     await assert.rejects(harness.behavior.callRpc("saveTranscript", { generation: 1, path: "elsewhere" }));
   } finally {
     if (previousHome === undefined) delete process.env.HOME;
@@ -101,6 +108,7 @@ test("BB background lifecycle uses the executable idle, sends exact commands, an
   const restarted = await until(read, (value) => value.generation === 2 && value.segments.length > 0);
   assert.equal(restarted.segments[0].final, false);
   assert.deepEqual(restarted.speakerNames, {});
+  assert.deepEqual(restarted.bookmarks, []);
   assert.deepEqual(await command({ cmd: "clear" }), { ok: true });
   assert.deepEqual((await until(read, (value) => value.generation === 3)).segments, []);
 
@@ -152,6 +160,9 @@ test("large and malformed protocol messages yield an honest error and bounded tr
   assert.equal(retained.omitted, true);
   assert.ok(retained.segments.length < 1000);
   assert.ok(JSON.stringify(retained.segments).length < 132_000);
+  assert.equal(helper.complete().segments.length, 1100);
+  assert.equal(helper.complete().omitted, false);
+  assert.equal(helper.complete().segments[0].id, "0");
   helper.command({ cmd: "toggleOverlay" });
   const state = await until(async () => helper.snapshot(), (value) => value.status === "error");
   assert.match(state.message ?? "", /oversized message/);
@@ -220,4 +231,54 @@ test("session speaker names apply to labels, search, and every export while keep
   assert.equal(cleanSpeakerName(" \n "), "");
   assert.equal(cleanSpeakerName("x".repeat(48)), "x".repeat(48));
   assert.equal(cleanSpeakerName("x".repeat(49)), null);
+});
+
+test("opt-in autosave waits for the last caption and runs once per stop", async (t) => {
+  const mock = `const send = event => console.log(JSON.stringify(event));
+    send({type:"state",status:"idle"});
+    process.stdin.once("data", () => {
+      send({type:"clear"});
+      send({type:"state",status:"starting"});
+      send({type:"state",status:"listening"});
+      send({type:"state",status:"stopped",finishing:true});
+      send({type:"segment",id:"1",startMs:0,endMs:1,language:"hi",english:"final",original:"",final:true});
+      send({type:"state",status:"stopped"});
+      send({type:"state",status:"stopped"});
+    })`;
+  const saved: string[] = [];
+  const helper = new Interpreter(process.execPath, (path) =>
+    spawn(path, ["-e", mock], { stdio: ["pipe", "pipe", "pipe"] }), () => {}, async session => {
+      saved.push(session.segments[0].english);
+      return { ok: true, message: "Saved" };
+    });
+  t.after(() => helper.dispose());
+  helper.launch();
+  await until(async () => helper.snapshot(), state => state.ready);
+  helper.command({ cmd: "start" });
+  await until(async () => helper.snapshot(), state => state.archiveMessage === "Saved");
+  assert.deepEqual(saved, ["final"]);
+});
+
+test("opt-in autosave preserves completed text on error or shutdown", async t => {
+  for (const error of [false, true]) {
+    const mock = `const send = event => console.log(JSON.stringify(event));
+      send({type:"state",status:"idle"});
+      process.stdin.once("data", () => {
+        send({type:"clear"});
+        send({type:"state",status:"starting"});
+        send({type:"state",status:"listening"});
+        send({type:"segment",id:"1",startMs:0,endMs:100,language:"en",original:"ok",english:"ok",final:true});
+        if (${error}) send({type:"state",status:"error"});
+      })`;
+    const saved: string[] = [];
+    const helper = new Interpreter(process.execPath, path => spawn(path, ["-e", mock], { stdio: ["pipe","pipe","pipe"] }),
+      () => {}, async state => { saved.push(state.status); return { ok:true }; });
+    t.after(() => helper.dispose());
+    helper.launch();
+    await until(async () => helper.snapshot(), state => state.ready);
+    helper.command({ cmd:"start" });
+    await until(async () => helper.snapshot(), state => state.segments.length === 1 && (!error || state.status === "error"));
+    await helper.dispose();
+    assert.deepEqual(saved, ["error"]);
+  }
 });

@@ -26,7 +26,11 @@ export class Interpreter {
   private failed = false;
   private transcript = new Map<string, { segment: Segment; size: number }>();
   private transcriptSize = 0;
-  // Session-local only: never written to disk, dropped on clear, new session and dispose.
+  // Only the rolling view is sent on every update. Save and export use the session.
+  private session = new Map<string, Segment>();
+  private incomplete = new Set<string>();
+  private bookmarks = new Set<string>();
+  private saving = new Set<Promise<void>>();
   private speakerNames = new Map<string, string>();
   private nativeEpoch = 0;
   private state: Omit<Snapshot, "segments" | "speakerNames"> = {
@@ -38,14 +42,38 @@ export class Interpreter {
     private readonly path: string,
     private readonly spawn: SpawnHelper,
     private readonly onChange: () => void,
+    private readonly autoSave?: (session: Snapshot) => Promise<Reply>,
   ) {}
 
   snapshot(): Snapshot {
     return {
-      ...this.state,
+      ...this.state, autoSave: Boolean(this.autoSave),
+      partial: this.incomplete.size > 0 || this.state.status === "error",
+      bookmarks: [...this.bookmarks].filter(id => this.transcript.has(id)),
       segments: Array.from(this.transcript.values(), ({ segment }) => segment),
       speakerNames: Object.fromEntries(this.speakerNames),
     };
+  }
+
+  complete(): Snapshot {
+    return { ...this.snapshot(), segments: [...this.session.values()], bookmarks: [...this.bookmarks], omitted: false };
+  }
+
+  private inSession() {
+    return this.state.finishing || ["starting", "listening", "paused"].includes(this.state.status);
+  }
+
+  private saveOnStop(interrupted = false) {
+    if (!this.autoSave || !this.session.size) return;
+    const session = this.complete();
+    if (interrupted) Object.assign(session, { status: "error", pending: null, finishing: false });
+    this.update({ archiveMessage: "Saving transcript…" });
+    const task = this.autoSave(session).catch(() => ({ message: "Autosave failed. Save manually." }))
+      .then(reply => {
+        if (!this.disposed && this.state.generation === session.generation) this.update({ archiveMessage: reply.message });
+      });
+    this.saving.add(task);
+    void task.finally(() => this.saving.delete(task));
   }
 
   launch(): Reply {
@@ -112,6 +140,15 @@ export class Interpreter {
   }
 
   command(command: Command): Reply {
+    if (command.cmd === "bookmark") {
+      if (this.disposed || command.generation !== this.state.generation || !this.session.has(command.id)) {
+        return { ok: false, message: "That caption is unavailable." };
+      }
+      if (command.marked) this.bookmarks.add(command.id);
+      else this.bookmarks.delete(command.id);
+      this.update({});
+      return { ok: true };
+    }
     if (command.cmd === "renameSpeaker") return this.renameSpeaker(command);
     if (!this.state.ready || !this.child || this.failed || this.disposed) {
       return { ok: false, message: "The native helper is unavailable." };
@@ -119,17 +156,15 @@ export class Interpreter {
 
     const { cmd } = command;
     const { status, pending } = this.state;
-    const options = { ...this.state.options };
-    if ("language" in command && command.language !== undefined) options.language = command.language;
-    if ("hideEnglish" in command && command.hideEnglish !== undefined) options.hideEnglish = command.hideEnglish;
-    if ("speakers" in command && command.speakers !== undefined) options.speakers = command.speakers;
-
     if (cmd === "start" || cmd === "configure") {
+      const { cmd: _, ...patch } = command;
+      const options = { ...this.state.options, ...patch };
       if (cmd === "configure" && (pending || ["starting", "listening", "paused"].includes(status)) &&
-          (options.language !== this.state.options.language || options.speakers !== this.state.options.speakers)) {
-        return { ok: false, message: "Stop listening before changing the language or speaker detection." };
+          (options.language !== this.state.options.language || options.speakers !== this.state.options.speakers ||
+           options.lowPower !== this.state.options.lowPower || options.vocabulary !== this.state.options.vocabulary)) {
+        return { ok: false, message: "Stop listening before changing speech settings." };
       }
-      if (cmd === "start" && (pending || !["idle", "stopped", "error"].includes(status))) {
+      if (cmd === "start" && (this.state.finishing || pending || !["idle", "stopped", "error"].includes(status))) {
         return { ok: false, message: "A session is already active." };
       }
       if (!this.write({ cmd, ...options })) return { ok: false, message: "The command could not be sent." };
@@ -138,10 +173,10 @@ export class Interpreter {
       return { ok: true };
     }
 
-    if (cmd === "toggleOverlay") {
+    if (cmd === "toggleOverlay" || cmd === "devices") {
       return this.write(command) ? { ok: true } : { ok: false, message: "The command could not be sent." };
     }
-    if ((pending && cmd !== "stop") ||
+    if (this.state.finishing || (pending && cmd !== "stop") ||
         (cmd === "pause" && status !== "listening") ||
         (cmd === "resume" && status !== "paused") ||
         (cmd === "stop" && pending !== "start" && !["starting", "listening", "paused"].includes(status))) {
@@ -154,16 +189,20 @@ export class Interpreter {
 
   dispose(): Promise<void> {
     if (this.shutdown) return this.shutdown;
+    if (this.inSession()) this.saveOnStop(true);
     this.disposed = true;
     clearTimeout(this.publishTimer);
     this.resetResponseTimer();
+    this.session.clear();
+    this.incomplete.clear();
+    this.bookmarks.clear();
     this.transcript.clear();
     this.transcriptSize = 0;
     this.speakerNames.clear();
     const child = this.child;
-    if (!child) return Promise.resolve();
+    if (!child) return Promise.all(this.saving).then(() => {});
 
-    this.shutdown = new Promise<void>((resolve) => {
+    const closed = new Promise<void>((resolve) => {
       const timer = setTimeout(() => child.kill("SIGKILL"), QUIT_MS);
       void this.closed.then(() => {
         clearTimeout(timer);
@@ -171,6 +210,7 @@ export class Interpreter {
       });
       child.stdin.end(`${JSON.stringify({ cmd: "quit" })}\n`);
     });
+    this.shutdown = Promise.all([closed, ...this.saving]).then(() => {});
     return this.shutdown;
   }
 
@@ -188,8 +228,13 @@ export class Interpreter {
       return;
     }
     const event = result.data;
+    if (event.type === "devices") {
+      this.update({ devices: event.devices });
+      return;
+    }
     if (event.type === "state") {
       const { pending, ready, options } = this.state;
+      const ended = this.inSession() && (event.status === "error" || (event.status === "stopped" && !event.finishing));
       const acknowledged = event.status === "error" ||
         (pending && pending !== "clear" && acceptedStates[pending].includes(event.status));
       if (!ready || acknowledged) this.resetResponseTimer();
@@ -197,12 +242,15 @@ export class Interpreter {
         status: event.status, finishing: event.finishing ?? false, message: event.message, ready: true,
         pending: acknowledged ? null : pending,
       });
+      if (ended) this.saveOnStop();
       if (!ready && this.speakerNames.size) this.syncSpeakerNames();
-      if (!ready && (options.language !== defaults.language || options.hideEnglish !== defaults.hideEnglish ||
-        options.speakers !== defaults.speakers)) this.write({ cmd: "configure", ...options });
+      if (!ready && Object.keys(options).some(k => options[k as keyof typeof options] !== defaults[k as keyof typeof options])) this.write({ cmd: "configure", ...options });
       return;
     }
     if (event.type === "clear") {
+      this.session.clear();
+      this.incomplete.clear();
+      this.bookmarks.clear();
       this.transcript.clear();
       this.transcriptSize = 0;
       this.speakerNames.clear();
@@ -211,10 +259,13 @@ export class Interpreter {
         this.resetResponseTimer();
         this.state.pending = null;
       }
-      this.update({ generation: this.state.generation + 1, omitted: false });
+      this.update({ generation: this.state.generation + 1, omitted: false, archiveMessage: undefined });
       return;
     }
     const { type: _, ...segment } = event;
+    this.session.set(segment.id, segment);
+    if (segment.originalSkipped || !segment.final) this.incomplete.add(segment.id);
+    else this.incomplete.delete(segment.id);
     this.transcriptSize -= this.transcript.get(segment.id)?.size ?? 0;
     const size = JSON.stringify(segment).length;
     this.transcript.set(segment.id, { segment, size });
@@ -235,7 +286,7 @@ export class Interpreter {
     if (generation !== this.state.generation) {
       return { ok: false, message: "The transcript changed. Rename the speaker again." };
     }
-    if (!Array.from(this.transcript.values()).some(({ segment }) => segment.speaker === speaker)) {
+    if (!Array.from(this.session.values()).some((segment) => segment.speaker === speaker)) {
       return { ok: false, message: "That speaker is no longer in the transcript." };
     }
     const cleaned = cleanSpeakerName(name);
@@ -283,6 +334,7 @@ export class Interpreter {
 
   private fail(message: string) {
     if (this.disposed || this.failed) return;
+    if (this.inSession()) this.saveOnStop(true);
     this.failed = true;
     this.resetResponseTimer();
     this.update({ status: "error", message, finishing: false, ready: false, pending: null });
@@ -291,6 +343,7 @@ export class Interpreter {
 
   private update(changes: Partial<Omit<Snapshot, "segments" | "speakerNames">>) {
     this.state = { ...this.state, ...changes, updatedAt: Date.now() };
+    if (this.state.archiveMessage === undefined) delete this.state.archiveMessage;
     if (this.state.message === undefined) delete this.state.message;
     if (this.publishTimer === undefined) {
       this.publishTimer = setTimeout(() => {

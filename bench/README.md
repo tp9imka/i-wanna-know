@@ -30,3 +30,14 @@ Sortformer did worse on both four-person recordings. On `tst01` it correctly att
 | Malayalam | train | 10011421501248766083 | 1000993459620487512 |
 | Tamil | dev | 10105741974673023255 | 10229295588311841863 |
 | Telugu | dev | 1011590415238839102 | 10224214821985237981 |
+
+## Low power comparison
+
+One local replay of 73.563 seconds of synthetic speech on Apple Silicon with speakers and automatic language detection enabled. Six short utterances in Hindi, Kannada, Telugu, Tamil, mixed Hindi-English and English repeated three times. A Swift helper build ran during each replay. Run the same WAV with and without `--low-power` using `bench/replay.py`.
+
+| Mode | CPU seconds | Median first English from start | Median final after speech | Final captions | Originals skipped |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Normal | 11.953 | 4.57 s | 3.44 s | 18 | 0 |
+| Low power | 10.997 | 5.05 s | 3.11 s | 18 | 15 |
+
+This run shows lower engine CPU time and an earlier final result, with a slower first preview. The results include startup and exclude system services. They do not establish battery life, build slowdown or natural speech accuracy. A separate short replay produced errors in Kannada and Tamil. Prefer normal mode when keeping the source text matters.

@@ -4,11 +4,22 @@ import Carbon
 /// Long captions keep their newest words visible.
 let currentCaptionChars = 240
 let priorCaptionChars = 150
-let priorCaptionCount = 2
+
+/// BB can change these; the defaults are the original look.
+struct OverlayStyle {
+    /// Current caption point size. Prior captions scale with it (15 pt at 22 pt).
+    var font = 22.0
+    /// Backdrop alpha.
+    var opacity = 0.92
+    /// Captions shown: the current one plus `lines - 1` prior ones.
+    var lines = 3
+}
 
 private final class Backdrop: NSView {
+    var opacity = OverlayStyle().opacity { didSet { needsDisplay = true } }
+
     override func draw(_ dirtyRect: NSRect) {
-        NSColor(white: 0.08, alpha: 0.92).setFill()
+        NSColor(white: 0.08, alpha: opacity).setFill()
         NSBezierPath(roundedRect: bounds, xRadius: 10, yRadius: 10).fill()
     }
 }
@@ -26,6 +37,19 @@ final class Overlay: NSObject, NSWindowDelegate {
     private let current = NSTextField(wrappingLabelWithString: "")
     private let pauseButton = NSButton(title: "Pause", target: nil, action: nil)
     private let stopButton = NSButton(title: "Stop", target: nil, action: nil)
+    private let backdrop = Backdrop()
+    var style = OverlayStyle() {
+        didSet {
+            current.font = .systemFont(ofSize: style.font, weight: .semibold)
+            prior.font = .systemFont(ofSize: (style.font * 15 / 22).rounded())
+            backdrop.opacity = style.opacity
+            prior.maximumNumberOfLines = max(4, style.lines - 1)
+            if style.lines != oldValue.lines || style.font != oldValue.font {
+                let height = 80 + style.font * (3 + Double(style.lines - 1))
+                panel.setContentSize(NSSize(width: panel.frame.width, height: max(200, height)))
+            }
+        }
+    }
 
     init(canShow: Bool) {
         self.canShow = canShow
@@ -48,10 +72,10 @@ final class Overlay: NSObject, NSWindowDelegate {
         statusLabel.lineBreakMode = .byTruncatingTail
         statusLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
         dot.font = .systemFont(ofSize: 13)
-        prior.font = .systemFont(ofSize: 15)
+        prior.font = .systemFont(ofSize: (style.font * 15 / 22).rounded())
         prior.textColor = NSColor(white: 0.72, alpha: 1)
         prior.maximumNumberOfLines = 4
-        current.font = .systemFont(ofSize: 22, weight: .semibold)
+        current.font = .systemFont(ofSize: style.font, weight: .semibold)
         current.textColor = .white
         current.maximumNumberOfLines = 4
         for label in [prior, current] {
@@ -74,7 +98,6 @@ final class Overlay: NSObject, NSWindowDelegate {
         stack.translatesAutoresizingMaskIntoConstraints = false
         header.translatesAutoresizingMaskIntoConstraints = false
 
-        let backdrop = Backdrop()
         backdrop.addSubview(stack)
         NSLayoutConstraint.activate([
             stack.leadingAnchor.constraint(equalTo: backdrop.leadingAnchor),
@@ -131,7 +154,7 @@ final class Overlay: NSObject, NSWindowDelegate {
             current.stringValue = status == .listening ? "Listening for speech…" : ""
             return
         }
-        prior.stringValue = visible.dropLast().suffix(priorCaptionCount)
+        prior.stringValue = visible.dropLast().suffix(style.lines - 1)
             .map { caption($0, limit: priorCaptionChars, names: speakerNames) }.joined(separator: "\n")
         current.stringValue = caption(last, limit: currentCaptionChars, names: speakerNames) + (last.final ? "" : " …")
     }

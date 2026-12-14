@@ -116,10 +116,12 @@ def test_main_flow(snapshot):
     partial, _ = n.expect(segment("s1", final=False), "partial s1")
     final, _ = n.expect(segment("s1", final=True), "final s1 (same id update)")
     if final:
+        check("originalSkipped" not in final, f"originalSkipped without low power: {final}")
         check(final["english"] == "Hello from the fake engine" and final["original"] == "नमस्ते"
               and final["speaker"] == "S1" and final["language"] == "hi", f"segment relayed wrong: {final}")
     args = json.load(open(n.engine_files(".args.json")[0]))
     check(args == ["--language", "hi", "--speakers"], f"engine args {args}")
+    check(json.load(open(n.engine_files(".env.json")[0])) == {"vocabulary": None}, "vocabulary env set by default")
 
     pcm = n.engine_files(".pcm")[0]
     before_pause = os.path.getsize(pcm)
@@ -226,9 +228,50 @@ def test_stalled_engine():
     check(n.finish() == 0, "exit on stdin EOF")
 
 
+def test_v04_options():
+    vocab = "VOCAB_SENTINEL Ramesh"
+    n = Native()
+    _, seen = n.expect(state("idle"), "idle on launch")
+    n.send({"cmd": "devices"})
+    msg, seen2 = n.expect(lambda m: m.get("type") == "devices", "devices reply")
+    check(not any(m.get("type") == "devices" for m in seen + seen2[:-1]), "devices event without a devices command")
+    check(msg is not None and isinstance(msg["devices"], list) and all(
+        set(d) == {"id", "name"} and isinstance(d["id"], str) and isinstance(d["name"], str) and d["id"]
+        for d in msg["devices"]), f"devices shape: {msg}")
+
+    n.send({"cmd": "configure", "vocabulary": "x" * 257, "deviceId": 5, "overlayFont": 33,
+            "overlayOpacity": True, "overlayLines": 2.5})
+    n.send({"cmd": "configure", "overlayFont": 13.9, "overlayOpacity": 0.49, "overlayLines": 7})
+    n.send({"cmd": "configure", "lowPower": True, "vocabulary": vocab, "deviceId": "missing-device",
+            "overlayFont": 32, "overlayOpacity": 0.5, "overlayLines": 1})
+    check(not any(m.get("type") == "state" for m in n.drain(0.3)), "configure changed the session state")
+    n.send({"cmd": "start", "language": "hi"})
+    n.expect(state("listening"), "listening in low power (synthetic capture ignores deviceId)")
+    final, _ = n.expect(segment("s1", final=True), "low-power final")
+    check(final and final.get("originalSkipped") is True and final["original"] == "", f"skipped original relayed: {final}")
+    check(json.load(open(n.engine_files(".args.json")[0])) == ["--language", "hi", "--low-power"], "low-power args")
+    check(json.load(open(n.engine_files(".env.json")[0])) == {"vocabulary": vocab}, "vocabulary via environment")
+
+    n.send({"cmd": "start", "lowPower": False, "vocabulary": "", "overlayFont": 14, "overlayOpacity": 1, "overlayLines": 6})
+    n.expect(state("listening"), "listening after options off")
+    time.sleep(0.2)
+    check(json.load(open(n.engine_files(".args.json")[-1])) == ["--language", "hi"], "low power off restores args")
+    check(json.load(open(n.engine_files(".env.json")[-1])) == {"vocabulary": None}, "empty vocabulary clears env")
+    n.send({"cmd": "quit"})
+    check(n.proc.wait(timeout=5) == 0, "quit exit code")
+    err = b"".join(n.stderr).decode(errors="replace")
+    for key in ("vocabulary", "deviceId", "overlayFont", "overlayOpacity", "overlayLines"):
+        check(f"ignored invalid {key}" in err, f"no rejection logged for {key}")
+    for key, count in (("overlayFont", 2), ("overlayOpacity", 2), ("overlayLines", 2), ("vocabulary", 1)):
+        check(err.count(f"ignored invalid {key}") == count, f"{key} rejections: {err.count(f'ignored invalid {key}')}")
+    check("VOCAB_SENTINEL" not in err and "xxxxxxxx" not in err, "vocabulary text in stderr")
+    check(not any(b"VOCAB_SENTINEL" in l for l in n.stdout_raw), "vocabulary text in stdout")
+    n.finish()
+
+
 snapshot = os.path.join(os.path.dirname(APP), "overlay-snapshot.png")
 tests = [lambda: test_main_flow(snapshot), test_engine_error, test_missing_engine,
-         test_mic_failure, test_replay_file, test_stalled_engine]
+         test_mic_failure, test_replay_file, test_stalled_engine, test_v04_options]
 for scenario in tests:
     scenario()
 check(os.path.exists(snapshot), "overlay snapshot not written")

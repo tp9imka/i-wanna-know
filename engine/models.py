@@ -38,40 +38,72 @@ class SpeechDetector:
         return probability.item() >= 0.5
 
 
-def select_language(scores):
+INDIAN = frozenset(LANGUAGES) - {"en"}
+# Clips this short carry little acoustic evidence, so the recent language may break a tie.
+SHORT_CLIP = RATE * 3
+MAX_VOCABULARY = 256
+
+
+def select_language(scores, context=None, short=False):
+    """Returns (language to decode with, label). The label is "und" unless the evidence is clear."""
     first, second = sorted(LANGUAGES, key=scores.get, reverse=True)[:2]
     # Keep an uncertain guess out of the English-only filter.
-    uncertain = scores[first] < 0.25 or scores[first] - scores[second] < 0.1
-    return first, "und" if uncertain else first
+    if scores[first] >= 0.25 and scores[first] - scores[second] >= 0.1:
+        return first, first
+    pair = (first, second)
+    if short and context in pair and context in INDIAN:
+        # Two weak signals agree. Never promote to English: that label hides the caption.
+        return context, context if context == first else "und"
+    # Mixed Indian and English speech: translating keeps the Indian-language words.
+    return next((code for code in pair if code in INDIAN), first), "und"
+
+
+def vocabulary_prompt(text):
+    """Optional names and terms to bias decoding. Never logged."""
+    if not text or not text.strip():
+        return None
+    if len(text) > MAX_VOCABULARY:
+        raise ValueError("Vocabulary is too long")
+    return text.strip()
 
 
 class Interpreter:
-    def __init__(self, language):
+    def __init__(self, language, low_power=False, vocabulary=None):
         self.language = language
+        self.context = None
         path = ROOT / "large-q5.bin"
         if not path.is_file():
             raise FileNotFoundError(path)
-        self.model = Model(str(path), n_threads=2, redirect_whispercpp_logs_to=None,
+        # The binding rejects initial_prompt=None.
+        prompt = {"initial_prompt": vocabulary} if vocabulary else {}
+        self.model = Model(str(path), n_threads=1 if low_power else 2, redirect_whispercpp_logs_to=None,
                            no_context=True, single_segment=True, print_progress=False,
                            print_realtime=False, print_timestamps=False, temperature_inc=0.0,
-                           greedy={"best_of": 1}, context_params={"use_gpu": True, "flash_attn": True})
+                           greedy={"best_of": 1}, context_params={"use_gpu": True, "flash_attn": True}, **prompt)
 
-    def decode(self, samples, language, translate):
-        result = self.model.transcribe(samples, language=language, translate=translate)
+    def decode(self, samples, language, translate, english_output=False):
+        result = self.model.transcribe(samples, language=language, translate=translate, extract_probability=english_output)
+        if english_output:
+            # Whisper's token score is a review cue, not a calibrated translation accuracy.
+            score = getattr(result[0], "probability", None) if len(result) == 1 else None
+            self.confidence = score if score is not None and 0 <= score <= 1 else None
         return " ".join(segment.text.strip() for segment in result).strip()
 
-    def recognize(self, samples, final):
+    def recognize(self, samples, final, late=lambda: False):
+        """Yields (label, original, english, final). original is None when it was skipped to catch up."""
         language = label = self.language
         if language == "auto":
             _, scores = self.model.auto_detect_language(samples)
-            language, label = select_language(scores)
-        english = self.decode(samples, language, language != "en")
+            language, label = select_language(scores, self.context, len(samples) < SHORT_CLIP)
+            if final and label != "und":
+                self.context = label
+        english = self.decode(samples, language, language != "en", english_output=True)
         if language == "en":
             yield label, english, english, final
         else:
             yield label, "", english, False
             if final:
-                yield label, self.decode(samples, language, False), english, True
+                yield label, None if late() else self.decode(samples, language, False), english, True
 
 
 class Speakers:

@@ -77,6 +77,7 @@ class EngineState:
         self.ready_event = threading.Event()
         # (end_ms, is_final, arrival_monotonic) -- deliberately no text.
         self.segments: list[tuple[int, bool, float]] = []
+        self.original_skipped = 0
         self.first_english: dict[int, float] = {}
         self.errors: list[str] = []
         self.protocol_errors: list[str] = []
@@ -112,6 +113,8 @@ class EngineState:
                     if msg["english"].strip():
                         self.first_english.setdefault(msg["startMs"], arrival)
                     self.segments.append((msg["endMs"], msg["final"], arrival))
+                    if msg["final"] and msg.get("originalSkipped") is True:
+                        self.original_skipped += 1
         elif mtype == "error":
             message = msg.get("message")
             with self.lock:
@@ -137,6 +140,8 @@ class EngineState:
             return "segment without string language"
         if not isinstance(msg.get("final"), bool):
             return "segment without bool final"
+        if "originalSkipped" in msg and msg["originalSkipped"] is not True:
+            return "segment with non-true originalSkipped"
         return None
 
 
@@ -201,7 +206,9 @@ def run_bench(args: argparse.Namespace) -> dict:
 
     try:
         proc = subprocess.Popen(
-            [str(engine), "--language", args.language] + (["--speakers"] if args.speakers else []),
+            [str(engine), "--language", args.language]
+            + (["--speakers"] if args.speakers else [])
+            + (["--low-power"] if args.low_power else []),
             cwd=repo_root,
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
@@ -283,6 +290,7 @@ def run_bench(args: argparse.Namespace) -> dict:
         "engine": str(engine),
         "language": args.language,
         "speakers": args.speakers,
+        "lowPower": args.low_power,
         "mode": "fast" if args.fast else "realtime",
         "audioSeconds": round(audio_seconds, 3),
         "warmupMs": (
@@ -295,6 +303,7 @@ def run_bench(args: argparse.Namespace) -> dict:
             "final": final_count,
             "interim": interim_count,
             "errors": len(state.errors) + len(state.protocol_errors),
+            "originalSkipped": state.original_skipped,
         },
         "wallTimeS": round(wall_seconds, 3),
         "totalWallTimeS": round(total_wall, 3),
@@ -343,6 +352,7 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Replay a WAV through ./engine/run and benchmark it.")
     parser.add_argument("wav", help="mono 16 kHz PCM16 WAV file")
     parser.add_argument("--speakers", action="store_true", help="Enable speaker detection")
+    parser.add_argument("--low-power", action="store_true", help="Pass --low-power to the engine")
     parser.add_argument("--language", default="auto", help="language code passed to the engine (default: auto)")
     parser.add_argument("--fast", action="store_true", help="feed as fast as possible instead of realtime")
     parser.add_argument(
