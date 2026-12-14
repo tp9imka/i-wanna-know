@@ -1,0 +1,14 @@
+**/.DS_Store
+.claude/
+**/__pycache__/
+engine/.venv/
+engine/models/
+native/.build/
+native/build/
+**/node_modules/
+**/dist/
+*.wav
+*.m4a
+*.aiff
+*.pcm
+*.log

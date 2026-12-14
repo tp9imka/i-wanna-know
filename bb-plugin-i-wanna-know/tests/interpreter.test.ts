@@ -1,0 +1,165 @@
+import assert from "node:assert/strict";
+import { spawn } from "node:child_process";
+import { chmod, copyFile, mkdtemp, readFile, rm } from "node:fs/promises";
+import { join } from "node:path";
+import { test } from "node:test";
+import { setTimeout } from "node:timers/promises";
+import { createFakePluginHost } from "@get-bb/plugin-sdk/testing";
+import plugin, { nativePath } from "../server.ts";
+import { Interpreter } from "../src/helper.ts";
+import { captionLines, matchesCaption, visibleSegments } from "../src/captions.ts";
+import { exportTranscript, formats, type Format } from "../src/export.ts";
+import { languageName, snapshotSchema, type Segment } from "../src/protocol.ts";
+
+async function until<T>(read: () => Promise<T>, predicate: (value: T) => boolean): Promise<T> {
+  const deadline = performance.now() + 3000;
+  do {
+    const value = await read();
+    if (predicate(value)) return value;
+    await setTimeout(15);
+  } while (performance.now() < deadline);
+  assert.fail("Timed out waiting for the helper");
+}
+
+test("BB background lifecycle uses the executable idle, sends exact commands, and disposes it", async (t) => {
+  const directory = await mkdtemp(join(import.meta.dirname, "../.test-"));
+  const path = join(directory, "Mock Interpreter.cjs");
+  await copyFile(join(import.meta.dirname, "mock-helper.cjs"), path);
+  await chmod(path, 0o755);
+
+  const { bb, harness } = createFakePluginHost({
+    pluginId: "i-wanna-know", settings: { nativeHelperPath: path }, dataDir: directory,
+  });
+  t.after(async () => {
+    await harness.lifecycle.dispose();
+    await rm(directory, { recursive: true, force: true });
+  });
+
+  const readCommands = async () =>
+    (await readFile(join(directory, "commands.jsonl"), "utf8")).trim().split("\n").filter(Boolean).map((line) => JSON.parse(line));
+  const read = async () => snapshotSchema.parse(await harness.behavior.callRpc("snapshot", null));
+  const command = (input: unknown) => harness.behavior.callRpc("command", input);
+  await plugin(bb);
+  const service = harness.behavior.runService("native-helper");
+  const idle = await until(read, (value) => value.ready);
+  assert.equal(idle.status, "idle");
+  assert.deepEqual(await readCommands(), []);
+  assert.deepEqual(idle.segments, []);
+  assert.deepEqual(idle.options, { language: "auto", hideEnglish: true, speakers: false });
+  await assert.rejects(command({ cmd: "start", language: "fr" }));
+
+  assert.deepEqual(await command({ cmd: "configure", language: "hi", speakers: true }), { ok: true });
+  assert.deepEqual(await command({ cmd: "start" }), { ok: true });
+  const listening = await until(read, (value) => value.status === "listening" && value.segments.length > 0);
+  assert.equal(listening.segments[0].original, "");
+  assert.equal(listening.segments[0].english, "Hello");
+  assert.equal(listening.generation, 1);
+  assert.equal((await command({ cmd: "start" }) as { ok: boolean }).ok, false);
+
+  assert.equal((await command({ cmd: "configure", speakers: false }) as { ok: boolean }).ok, false);
+  assert.equal((await command({ cmd: "configure", language: "ta" }) as { ok: boolean }).ok, false);
+
+  assert.deepEqual(await command({ cmd: "pause" }), { ok: true });
+  const paused = await until(read, (value) => value.status === "paused");
+  assert.equal(paused.segments.length, 1);
+  assert.equal(paused.segments[0].original, "नमस्ते");
+  assert.equal(paused.segments[0].final, true);
+
+  assert.deepEqual(await command({ cmd: "resume" }), { ok: true });
+  await until(read, (value) => value.status === "listening");
+  assert.deepEqual(await command({ cmd: "stop" }), { ok: true });
+  assert.deepEqual((await until(read, (value) => value.status === "stopped")).segments, paused.segments);
+  assert.deepEqual(await command({ cmd: "toggleOverlay" }), { ok: true });
+
+  assert.deepEqual(await command({ cmd: "start", language: "ta" }), { ok: true });
+  const restarted = await until(read, (value) => value.generation === 2 && value.segments.length > 0);
+  assert.equal(restarted.segments[0].final, false);
+  assert.deepEqual(await command({ cmd: "clear" }), { ok: true });
+  assert.deepEqual((await until(read, (value) => value.generation === 3)).segments, []);
+
+  service.controller.abort();
+  await service.done;
+  const commands = await readCommands();
+  assert.deepEqual(commands, [
+    { cmd: "configure", language: "hi", hideEnglish: true, speakers: true },
+    { cmd: "start", language: "hi", hideEnglish: true, speakers: true },
+    { cmd: "pause" }, { cmd: "resume" }, { cmd: "stop" }, { cmd: "toggleOverlay" },
+    { cmd: "start", language: "ta", hideEnglish: true, speakers: true },
+    { cmd: "clear" }, { cmd: "quit" },
+  ]);
+});
+
+test("source and built server resolve the same sibling helper and accept an absolute override", () => {
+  const expected = "/repo/native/build/IWannaKnow.app/Contents/MacOS/IWannaKnow";
+  assert.equal(nativePath("", "file:///repo/bb-plugin-i-wanna-know/server.ts"), expected);
+  assert.equal(nativePath("", "file:///repo/bb-plugin-i-wanna-know/dist/server.js"), expected);
+  assert.equal(nativePath("/another checkout/IWannaKnow", "file:///repo/plugin/server.ts"), "/another checkout/IWannaKnow");
+});
+
+test("a missing executable reports an error without fabricating a session", async (t) => {
+  const helper = new Interpreter("/missing/IWannaKnow", (path) =>
+    spawn(path, [], { stdio: ["pipe", "pipe", "pipe"] }), () => {});
+  t.after(() => helper.dispose());
+  helper.launch();
+  const state = await until(async () => helper.snapshot(), (value) => value.status === "error");
+  assert.equal(state.ready, false);
+  assert.match(state.message ?? "", /missing or cannot be executed/);
+  assert.deepEqual(state.segments, []);
+  assert.equal(helper.command({ cmd: "start" }).ok, false);
+});
+
+test("large and malformed protocol messages yield an honest error and bounded transcript", async (t) => {
+  const mock = `process.stdout.write(JSON.stringify({type: 'state', status: 'idle'})+'\\n');
+    for (let i = 0; i < 1100; i++) {
+      process.stdout.write(JSON.stringify({type: 'segment',id: String(i),startMs: i,endMs: i,language: 'te',original: 'a'.repeat(1024),english: 'b',final: true})+'\\n');
+    }
+    process.stdin.once('data', () => process.stdout.write('x'.repeat(70000)))`;
+  const helper = new Interpreter(process.execPath, (path) =>
+    spawn(path, ["-e", mock], { stdio: ["pipe", "pipe", "pipe"] }), () => {});
+  t.after(() => helper.dispose());
+  helper.launch();
+  const retained = await until(async () => helper.snapshot(), (value) => value.segments.at(-1)?.id === "1099");
+  assert.equal(retained.omitted, true);
+  assert.ok(retained.segments.length < 1000);
+  assert.ok(JSON.stringify(retained.segments).length < 132_000);
+  helper.command({ cmd: "toggleOverlay" });
+  const state = await until(async () => helper.snapshot(), (value) => value.status === "error");
+  assert.match(state.message ?? "", /oversized message/);
+  assert.deepEqual(state.segments, retained.segments);
+});
+
+test("reports an uncertain source language by name", () => {
+  assert.equal(languageName("und"), "Uncertain");
+  assert.equal(languageName("kn"), "Kannada");
+});
+
+test("hiding English-only speech retains Indian translations in display, search, and every export", () => {
+  const hindi: Segment = {
+    id: "hi", startMs: 1234, endMs: 2345, language: "hi", original: "नमस्ते", english: "Hello there", final: true,
+  };
+  const english: Segment = {
+    ...hindi, id: "en", language: "en", original: "English-only speech", english: "English-only speech",
+  };
+  const partial: Segment = { ...hindi, id: "partial", original: "", english: "English partial", final: false };
+  const rows = [hindi, english, partial];
+
+  assert.deepEqual(visibleSegments(rows, true), [hindi, partial]);
+  assert.deepEqual(visibleSegments(rows, false), rows);
+  assert.deepEqual(captionLines(hindi, "bilingual").map(({ text }) => text), ["Hello there", "नमस्ते"]);
+  assert.deepEqual(captionLines(partial, "bilingual"), [{ language: "en", text: "English partial" }]);
+  assert.equal(matchesCaption(hindi, "hello"), true);
+  assert.equal(matchesCaption(partial, "english partial"), true);
+  assert.equal(matchesCaption(hindi, "नमस्ते"), true);
+
+  for (const format of Object.keys(formats) as Format[]) {
+    const output = exportTranscript(format, rows, true);
+    assert.match(output, /Hello there/);
+    assert.match(output, /नमस्ते/);
+    assert.doesNotMatch(output, /English\\?-only speech|English partial/);
+    assert.match(exportTranscript(format, rows, false), /English\\?-only speech/);
+  }
+  assert.match(exportTranscript("srt", rows, true), /00:00:01,234 --> 00:00:02,345\nHello there\nनमस्ते/);
+  assert.match(exportTranscript("vtt", rows, true), /^WEBVTT\n\n1\n00:00:01.234 --> 00:00:02.345/);
+  assert.doesNotMatch(exportTranscript("txt", rows, true, "english"), /नमस्ते/);
+  assert.doesNotMatch(exportTranscript("json", rows, true, "original"), /Hello there/);
+});
