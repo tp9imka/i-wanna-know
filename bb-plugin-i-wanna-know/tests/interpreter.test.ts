@@ -7,9 +7,9 @@ import { setTimeout } from "node:timers/promises";
 import { createFakePluginHost } from "@get-bb/plugin-sdk/testing";
 import plugin, { nativePath } from "../server.ts";
 import { Interpreter } from "../src/helper.ts";
-import { captionLines, matchesCaption, visibleSegments } from "../src/captions.ts";
+import { captionLines, matchesCaption, speakerLabel, visibleSegments } from "../src/captions.ts";
 import { exportTranscript, formats, type Format } from "../src/export.ts";
-import { languageName, snapshotSchema, type Segment } from "../src/protocol.ts";
+import { cleanSpeakerName, languageName, snapshotSchema, type Segment } from "../src/protocol.ts";
 
 async function until<T>(read: () => Promise<T>, predicate: (value: T) => boolean): Promise<T> {
   const deadline = performance.now() + 3000;
@@ -56,6 +56,20 @@ test("BB background lifecycle uses the executable idle, sends exact commands, an
   assert.equal(listening.generation, 1);
   assert.equal((await command({ cmd: "start" }) as { ok: boolean }).ok, false);
 
+  const rename = (name: string, extra = {}) =>
+    command({ cmd: "renameSpeaker", speaker: "Speaker 1", name, generation: 1, ...extra }) as Promise<{ ok: boolean; message?: string }>;
+  const tooLong = await rename("Secret " + "x".repeat(48));
+  assert.equal(tooLong.ok, false);
+  assert.doesNotMatch(tooLong.message ?? "", /Secret/);
+  assert.equal((await rename("Asha", { generation: 0 })).ok, false);
+  assert.equal((await rename("Asha", { speaker: "Speaker 9" })).ok, false);
+  await assert.rejects(rename("Asha", { generation: -1 }));
+  assert.deepEqual(await rename("  Asha\n\u202E  Rao "), { ok: true });
+  assert.deepEqual((await until(read, (value) => "Speaker 1" in value.speakerNames)).speakerNames, { "Speaker 1": "Asha Rao" });
+  assert.deepEqual(await rename(""), { ok: true });
+  assert.deepEqual((await until(read, (value) => !("Speaker 1" in value.speakerNames))).segments[0].speaker, "Speaker 1");
+  assert.deepEqual(await rename("Asha"), { ok: true });
+
   assert.equal((await command({ cmd: "configure", speakers: false }) as { ok: boolean }).ok, false);
   assert.equal((await command({ cmd: "configure", language: "ta" }) as { ok: boolean }).ok, false);
 
@@ -69,11 +83,24 @@ test("BB background lifecycle uses the executable idle, sends exact commands, an
   await until(read, (value) => value.status === "listening");
   assert.deepEqual(await command({ cmd: "stop" }), { ok: true });
   assert.deepEqual((await until(read, (value) => value.status === "stopped")).segments, paused.segments);
+  const previousHome = process.env.HOME;
+  try {
+    process.env.HOME = directory;
+    const saved = await harness.behavior.callRpc("saveTranscript", { generation: listening.generation }) as { ok: boolean; message: string };
+    assert.ok(saved.ok);
+    const path = join(directory, saved.message.replace(/^Saved ~\//, ""));
+    assert.match(await readFile(path, "utf8"), /Asha/);
+    await assert.rejects(harness.behavior.callRpc("saveTranscript", { generation: 1, path: "elsewhere" }));
+  } finally {
+    if (previousHome === undefined) delete process.env.HOME;
+    else process.env.HOME = previousHome;
+  }
   assert.deepEqual(await command({ cmd: "toggleOverlay" }), { ok: true });
 
   assert.deepEqual(await command({ cmd: "start", language: "ta" }), { ok: true });
   const restarted = await until(read, (value) => value.generation === 2 && value.segments.length > 0);
   assert.equal(restarted.segments[0].final, false);
+  assert.deepEqual(restarted.speakerNames, {});
   assert.deepEqual(await command({ cmd: "clear" }), { ok: true });
   assert.deepEqual((await until(read, (value) => value.generation === 3)).segments, []);
 
@@ -83,6 +110,9 @@ test("BB background lifecycle uses the executable idle, sends exact commands, an
   assert.deepEqual(commands, [
     { cmd: "configure", language: "hi", hideEnglish: true, speakers: true },
     { cmd: "start", language: "hi", hideEnglish: true, speakers: true },
+    { cmd: "speakerNames", epoch: 1, names: { "Speaker 1": "Asha Rao" } },
+    { cmd: "speakerNames", epoch: 1, names: {} },
+    { cmd: "speakerNames", epoch: 1, names: { "Speaker 1": "Asha" } },
     { cmd: "pause" }, { cmd: "resume" }, { cmd: "stop" }, { cmd: "toggleOverlay" },
     { cmd: "start", language: "ta", hideEnglish: true, speakers: true },
     { cmd: "clear" }, { cmd: "quit" },
@@ -162,4 +192,32 @@ test("hiding English-only speech retains Indian translations in display, search,
   assert.match(exportTranscript("vtt", rows, true), /^WEBVTT\n\n1\n00:00:01.234 --> 00:00:02.345/);
   assert.doesNotMatch(exportTranscript("txt", rows, true, "english"), /नमस्ते/);
   assert.doesNotMatch(exportTranscript("json", rows, true, "original"), /Hello there/);
+});
+
+test("session speaker names apply to labels, search, and every export while keeping the stable id", () => {
+  const first: Segment = { id: "a", startMs: 0, endMs: 900, language: "hi", original: "नमस्ते", english: "Hello", final: true, speaker: "S1" };
+  const later: Segment = { ...first, id: "b", startMs: 1000, endMs: 1900, english: "Again" };
+  const other: Segment = { ...first, id: "c", startMs: 2000, endMs: 2900, english: "Hi", speaker: "S2" };
+  const names = { S1: "Asha" };
+  const rows = [first, later, other];
+
+  assert.equal(speakerLabel(later, names), "Asha");
+  assert.equal(speakerLabel(other, names), "S2");
+  assert.equal(speakerLabel({ ...first, speaker: "constructor" }, names), "constructor");
+  assert.equal(matchesCaption(first, "asha", names), true);
+  assert.equal(matchesCaption(first, "asha"), false);
+  for (const format of Object.keys(formats) as Format[]) {
+    const output = exportTranscript(format, rows, true, "bilingual", names);
+    assert.equal(output.match(/Asha/g)?.length, 2, format);
+    assert.match(output, /S2/);
+    assert.doesNotMatch(exportTranscript(format, rows, true), /Asha/);
+  }
+  assert.deepEqual(JSON.parse(exportTranscript("json", rows, true, "bilingual", names))[0],
+    { id: "a", startMs: 0, endMs: 900, language: "hi", final: true, speaker: "Asha", speakerId: "S1", english: "Hello", original: "नमस्ते" });
+
+  assert.equal(cleanSpeakerName("  Dr.\tAsha \u202Eof\u0000 Pune  "), "Dr. Asha of Pune");
+  assert.equal(cleanSpeakerName("ആശ\u200d"), "ആശ\u200d");
+  assert.equal(cleanSpeakerName(" \n "), "");
+  assert.equal(cleanSpeakerName("x".repeat(48)), "x".repeat(48));
+  assert.equal(cleanSpeakerName("x".repeat(49)), null);
 });

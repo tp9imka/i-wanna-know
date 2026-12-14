@@ -129,7 +129,12 @@
 .iwk-row + li { border-top: 1px solid var(--iwk-line); }
 .iwk-time { padding-top: 0.1rem; min-width: 2.5rem; color: var(--iwk-muted); font: 0.75rem/1.5 ui-monospace, monospace; }
 .iwk-caption-meta { display: flex; align-items: baseline; gap: 0.5rem; flex-wrap: wrap; margin-bottom: 0.2rem; color: var(--iwk-muted); font-size: 0.72rem; }
-.iwk-speaker { color: var(--speaker); background: color-mix(in srgb, var(--speaker) 11%, var(--iwk-surface)); border-radius: 0.28rem; padding: 0.07rem 0.32rem; font-weight: 650; }
+.iwk button.iwk-speaker { display: inline; min-height: 0; color: var(--speaker); background: color-mix(in srgb, var(--speaker) 11%, var(--iwk-surface)); border: 0; border-radius: 0.28rem; padding: 0.07rem 0.32rem; font-weight: 650; }
+.iwk button.iwk-speaker:enabled:hover { background: color-mix(in srgb, var(--speaker) 20%, var(--iwk-surface)); }
+.iwk button.iwk-speaker:focus-visible { outline: 2px solid var(--speaker); outline-offset: 1px; }
+.iwk-speaker-editor { display: inline-flex; flex-wrap: wrap; gap: 0.3rem; align-items: center; }
+.iwk-speaker-editor :is(input, button) { min-height: 1.6rem; padding: 0.1rem 0.45rem; }
+.iwk-speaker-editor input { width: 12rem; }
 .iwk-speaker[data-color="0"] { --speaker: var(--iwk-green); }
 .iwk-speaker[data-color="1"] { --speaker: light-dark(#674292, #d5acff); }
 .iwk-speaker[data-color="2"] { --speaker: light-dark(#a04c19, #ffba8b); }

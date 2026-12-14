@@ -11,6 +11,12 @@ let maxQueuedAudioSeconds = 10
 let maxSegments = 100
 // Finish the current utterance across a pause. Exceeds the detector's end silence.
 let pauseSilence = Data(count: 20 * 512 * 2)
+// Streaming diarization needs future context before it confirms the end of a turn.
+let speakerPauseSilence = Data(count: 32000 * 2)
+/// Bounds for session-local speaker names sent by BB (UTF-16 units, like BB's limit).
+let maxSpeakerNames = 32
+let maxSpeakerIdLength = 96
+let maxSpeakerNameLength = 48
 
 struct Segment {
     let id: String
@@ -56,6 +62,10 @@ final class Controller {
     private var language = "auto"
     private(set) var hideEnglish = true
     private var speakers = false
+    /// Display names for speaker ids. Memory only; dropped with the transcript.
+    private var speakerNames: [String: String] = [:]
+    /// Clear events emitted so far. BB tags names with it, so names for an older transcript are ignored.
+    private var clears = 0
 
     private var session = 0
     private var engine: EngineProcess?
@@ -90,9 +100,9 @@ final class Controller {
         case "resume": resume()
         case "clear":
             if draining { teardown(); setStatus(.stopped) }
-            segments.removeAll()
-            emit(["type": "clear"])
+            clearTranscript()
             render()
+        case "speakerNames": renameSpeakers(o)
         case "toggleOverlay": overlay?.toggle()
         case "quit": quit()
         default: log("ignored unknown command \(cmd)")
@@ -107,11 +117,30 @@ final class Controller {
         if let value = o["speakers"] as? Bool { speakers = value }
     }
 
+    private func clearTranscript() {
+        segments.removeAll()
+        speakerNames.removeAll()
+        clears += 1
+        emit(["type": "clear"])
+    }
+
+    /// Never logs the names themselves.
+    private func renameSpeakers(_ o: [String: Any]) {
+        guard (o["epoch"] as? Int) == clears else { return }
+        guard let names = o["names"] as? [String: String], names.count <= maxSpeakerNames,
+              names.allSatisfy({ !$0.key.isEmpty && $0.key.utf16.count <= maxSpeakerIdLength
+                  && !$0.value.isEmpty && $0.value.utf16.count <= maxSpeakerNameLength }) else {
+            log("ignored invalid speaker names")
+            return
+        }
+        speakerNames = names
+        render()
+    }
+
     func start() {
         teardown()
         let current = session
-        segments.removeAll()
-        emit(["type": "clear"])
+        clearTranscript()
         overlay?.show()
 
         guard FileManager.default.isExecutableFile(atPath: engineURL.path) else {
@@ -159,7 +188,7 @@ final class Controller {
     func pause() {
         guard status == .starting || status == .listening, !draining else { return }
         stopCapture()
-        if engineReady { engine?.input.write(pauseSilence) }
+        if engineReady { engine?.input.write(speakers ? speakerPauseSilence : pauseSilence) }
         setStatus(.paused)
     }
 
@@ -294,6 +323,6 @@ final class Controller {
 
     private func render() {
         overlay?.render(status: status, message: message, finishing: draining,
-                        segments: segments, hideEnglish: hideEnglish)
+                        segments: segments, hideEnglish: hideEnglish, speakerNames: speakerNames)
     }
 }

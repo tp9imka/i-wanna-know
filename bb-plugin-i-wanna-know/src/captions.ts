@@ -1,4 +1,4 @@
-import type { Segment } from "./protocol.ts";
+import type { Segment, SpeakerNames } from "./protocol.ts";
 
 export const captionViews = { bilingual: "Bilingual", english: "English", original: "Original" };
 export type CaptionView = keyof typeof captionViews;
@@ -7,8 +7,13 @@ export function visibleSegments(segments: readonly Segment[], hideEnglish: boole
   return hideEnglish ? segments.filter((row) => row.language !== "en") : segments;
 }
 
-export function matchesCaption(row: Segment, search: string) {
-  return [row.english, row.original, row.speaker].some((value) => value?.toLocaleLowerCase().includes(search));
+/** The session-local name for the row's speaker, or its original label. */
+export function speakerLabel(row: Segment, names: SpeakerNames = {}) {
+  return row.speaker && Object.hasOwn(names, row.speaker) ? names[row.speaker] : row.speaker;
+}
+
+export function matchesCaption(row: Segment, search: string, names: SpeakerNames = {}) {
+  return [row.english, row.original, speakerLabel(row, names)].some((value) => value?.toLocaleLowerCase().includes(search));
 }
 
 export function captionLines(row: Segment, view: CaptionView) {

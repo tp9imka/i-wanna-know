@@ -1,6 +1,7 @@
 """Read mono PCM16 from stdin and emit revision-friendly JSON Lines on stdout."""
 import argparse
 from collections import deque
+from contextlib import ExitStack
 import fcntl
 import json
 import struct
@@ -9,6 +10,7 @@ import sys
 
 import numpy as np
 
+import speaker_turns
 from models import FRAME, RATE, LANGUAGES, Interpreter, Speakers, SpeechDetector
 
 FRAME_MS = FRAME * 1000 // RATE
@@ -70,23 +72,40 @@ def should_decode(stream, final):
     return queued < MAX_PREVIEW_BACKLOG
 
 
-def listen(args):
-    detector = SpeechDetector()
-    interpreter = Interpreter(args.language)
-    speakers = Speakers() if args.speakers else None
-    emit({"type": "ready"})
-    for start, end, audio, final in phrases(sys.stdin.buffer, detector):
+def transcribe(interpreter, events, speakers=None):
+    for start, end, audio, final, label in events:
         if not should_decode(sys.stdin.buffer, final):
             continue
         for language, original, english, complete in interpreter.recognize(audio, final):
-            segment = dict(type="segment", id=str(start), startMs=start * FRAME_MS,
-                           endMs=end * FRAME_MS, language=language, original=original,
-                           english=english, final=complete)
+            segment = dict(type="segment", id=str(start), startMs=start, endMs=end,
+                           language=language, original=original, english=english, final=complete)
             if speakers and complete:
-                speaker = speakers.label(audio)
-                if speaker:
-                    segment["speaker"] = speaker
+                label = speakers.label(audio)
+            if label:
+                segment["speaker"] = label
             emit(segment)
+
+
+def listen(args):
+    streaming = args.speakers and speaker_turns.available()
+    with ExitStack() as stack:
+        process = None
+        if streaming:
+            try:
+                process = stack.enter_context(speaker_turns.open_sortformer())
+            except (OSError, ValueError, RuntimeError):
+                print("Using WeSpeaker. Check engine/setup-speakers.", file=sys.stderr)
+        interpreter = Interpreter(args.language)
+        if process:
+            events = speaker_turns.turns(speaker_turns.frames(sys.stdin.buffer, process))
+            speakers = None
+        else:
+            detector = SpeechDetector()
+            speakers = Speakers() if args.speakers else None
+            events = ((start * FRAME_MS, end * FRAME_MS, audio, final, None)
+                      for start, end, audio, final in phrases(sys.stdin.buffer, detector))
+        emit({"type": "ready"})
+        transcribe(interpreter, events, speakers)
 
 
 if __name__ == "__main__":

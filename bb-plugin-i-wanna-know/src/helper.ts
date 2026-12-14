@@ -1,6 +1,6 @@
 import type { ChildProcessByStdio } from "node:child_process";
 import type { Readable, Writable } from "node:stream";
-import { defaults, eventSchema, type Command, type Pending, type Reply, type Segment, type Snapshot, type Status, type WireCommand } from "./protocol.ts";
+import { cleanSpeakerName, defaults, eventSchema, MAX_NAMED_SPEAKERS, type Command, type Pending, type Reply, type Segment, type Snapshot, type Status, type WireCommand } from "./protocol.ts";
 
 export type SpawnHelper = (path: string) => ChildProcessByStdio<Writable, Readable, Readable>;
 const MAX_LINE = 64 * 1024;
@@ -26,7 +26,10 @@ export class Interpreter {
   private failed = false;
   private transcript = new Map<string, { segment: Segment; size: number }>();
   private transcriptSize = 0;
-  private state: Omit<Snapshot, "segments"> = {
+  // Session-local only: never written to disk, dropped on clear, new session and dispose.
+  private speakerNames = new Map<string, string>();
+  private nativeEpoch = 0;
+  private state: Omit<Snapshot, "segments" | "speakerNames"> = {
     status: "idle", ready: false, updatedAt: null, pending: null,
     options: { ...defaults }, generation: 0, omitted: false,
   };
@@ -38,7 +41,11 @@ export class Interpreter {
   ) {}
 
   snapshot(): Snapshot {
-    return { ...this.state, segments: Array.from(this.transcript.values(), ({ segment }) => segment) };
+    return {
+      ...this.state,
+      segments: Array.from(this.transcript.values(), ({ segment }) => segment),
+      speakerNames: Object.fromEntries(this.speakerNames),
+    };
   }
 
   launch(): Reply {
@@ -46,6 +53,7 @@ export class Interpreter {
     if (this.child) return this.failed ? { ok: false, message: "The previous helper is still closing." } : { ok: true };
 
     this.failed = false;
+    this.nativeEpoch = 0;
     this.update({ status: "idle", ready: false, message: undefined });
     try {
       const child = this.spawn(this.path);
@@ -104,6 +112,7 @@ export class Interpreter {
   }
 
   command(command: Command): Reply {
+    if (command.cmd === "renameSpeaker") return this.renameSpeaker(command);
     if (!this.state.ready || !this.child || this.failed || this.disposed) {
       return { ok: false, message: "The native helper is unavailable." };
     }
@@ -150,6 +159,7 @@ export class Interpreter {
     this.resetResponseTimer();
     this.transcript.clear();
     this.transcriptSize = 0;
+    this.speakerNames.clear();
     const child = this.child;
     if (!child) return Promise.resolve();
 
@@ -187,6 +197,7 @@ export class Interpreter {
         status: event.status, finishing: event.finishing ?? false, message: event.message, ready: true,
         pending: acknowledged ? null : pending,
       });
+      if (!ready && this.speakerNames.size) this.syncSpeakerNames();
       if (!ready && (options.language !== defaults.language || options.hideEnglish !== defaults.hideEnglish ||
         options.speakers !== defaults.speakers)) this.write({ cmd: "configure", ...options });
       return;
@@ -194,6 +205,8 @@ export class Interpreter {
     if (event.type === "clear") {
       this.transcript.clear();
       this.transcriptSize = 0;
+      this.speakerNames.clear();
+      this.nativeEpoch++;
       if (this.state.pending === "clear") {
         this.resetResponseTimer();
         this.state.pending = null;
@@ -214,6 +227,31 @@ export class Interpreter {
       omitted = true;
     }
     this.update({ omitted });
+  }
+
+  // Messages never echo the name, so a rejected edit cannot leak it into status text.
+  private renameSpeaker({ speaker, name, generation }: Extract<Command, { cmd: "renameSpeaker" }>): Reply {
+    if (this.disposed) return { ok: false, message: "The interpreter has been closed." };
+    if (generation !== this.state.generation) {
+      return { ok: false, message: "The transcript changed. Rename the speaker again." };
+    }
+    if (!Array.from(this.transcript.values()).some(({ segment }) => segment.speaker === speaker)) {
+      return { ok: false, message: "That speaker is no longer in the transcript." };
+    }
+    const cleaned = cleanSpeakerName(name);
+    if (cleaned === null) return { ok: false, message: "The name is too long." };
+    if (!cleaned || cleaned === speaker) this.speakerNames.delete(speaker);
+    else if (!this.speakerNames.has(speaker) && this.speakerNames.size >= MAX_NAMED_SPEAKERS) {
+      return { ok: false, message: "Too many renamed speakers in this session." };
+    } else this.speakerNames.set(speaker, cleaned);
+    this.update({});
+    // When the helper is down, the first state after relaunch sends the names.
+    if (this.state.ready && this.child && !this.failed) this.syncSpeakerNames();
+    return { ok: true };
+  }
+
+  private syncSpeakerNames() {
+    this.write({ cmd: "speakerNames", epoch: this.nativeEpoch, names: Object.fromEntries(this.speakerNames) });
   }
 
   private waitFor(cmd: Pending) {
@@ -251,7 +289,7 @@ export class Interpreter {
     this.child?.kill("SIGKILL");
   }
 
-  private update(changes: Partial<Omit<Snapshot, "segments">>) {
+  private update(changes: Partial<Omit<Snapshot, "segments" | "speakerNames">>) {
     this.state = { ...this.state, ...changes, updatedAt: Date.now() };
     if (this.state.message === undefined) delete this.state.message;
     if (this.publishTimer === undefined) {

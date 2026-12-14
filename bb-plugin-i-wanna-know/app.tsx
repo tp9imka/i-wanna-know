@@ -14,6 +14,7 @@ function Page() {
   const { data, error } = experimental_useRpcQuery({ contract: rpcContract, method: "snapshot", input: null });
   const connection = useRealtimeConnectionState();
   return <InterpreterPage snapshot={data} connectionError={Boolean(error) || connection === "reconnecting"}
+    save={(generation) => rpc.call("saveTranscript", { generation })}
     send={(command) => rpc.call("command", command)} reconnect={() => rpc.call("reconnect", null)} />;
 }
 

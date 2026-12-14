@@ -43,6 +43,7 @@ createInterface({ input: process.stdin }).on("line", (line) => {
     case "quit": process.stdout.end(() => process.exit(0)); break;
     case "configure": break;
     case "toggleOverlay": break;
+    case "speakerNames": break;
     default: process.exit(2);
   }
 });

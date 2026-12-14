@@ -125,7 +125,7 @@ def test_main_flow(snapshot):
     before_pause = os.path.getsize(pcm)
     n.send({"cmd": "pause"})
     n.expect(state("paused"), "paused")
-    silence = 20 * 512 * 2
+    silence = 32000 * 2
     deadline = time.monotonic() + 2
     while os.path.getsize(pcm) < before_pause + silence and time.monotonic() < deadline:
         time.sleep(0.01)
@@ -158,10 +158,19 @@ def test_main_flow(snapshot):
     late = n.drain(1.5)
     check(not any(m.get("id") == "stale" for m in late), "stale segment from killed engine leaked")
     check(not any(m.get("status") == "error" for m in late), f"old engine exit leaked: {late}")
+    check(any(m.get("speaker") == "S1" for m in late), "session 3 has no S1 caption for the overlay snapshot")
+
+    # Four clears so far (start, clear, start, start). Names for an older epoch or out of bounds are ignored;
+    # the overlay snapshot written on quit should still label S1 as "Asha".
+    n.send({"cmd": "speakerNames", "epoch": 4, "names": {"S1": "Asha"}})
+    n.send({"cmd": "speakerNames", "epoch": 3, "names": {"S1": "Stale Name"}})
+    n.send({"cmd": "speakerNames", "epoch": 4, "names": {"S1": "x" * 49}})
+    check(not any(m.get("type") == "state" for m in n.drain(0.3)), "speaker names changed the session state")
 
     n.send({"cmd": "quit"})
     check(n.proc.wait(timeout=5) == 0, "quit exit code")
     check(not any(b"Hello" in l or "नमस्ते".encode() in l for l in n.stderr), "transcript text in stderr")
+    check(not any(b"Asha" in l or b"Stale Name" in l for l in n.stderr), "speaker name in stderr")
     n.finish()
 
 

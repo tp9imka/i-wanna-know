@@ -84,7 +84,7 @@ final class Overlay: NSObject, NSWindowDelegate {
             header.widthAnchor.constraint(equalTo: stack.widthAnchor, constant: -28),
         ])
         panel.contentView = backdrop
-        render(status: .idle, message: nil, finishing: false, segments: [], hideEnglish: true)
+        render(status: .idle, message: nil, finishing: false, segments: [], hideEnglish: true, speakerNames: [:])
     }
 
     func show() {
@@ -104,7 +104,8 @@ final class Overlay: NSObject, NSWindowDelegate {
         return false
     }
 
-    func render(status: Status, message: String?, finishing: Bool, segments: [Segment], hideEnglish: Bool) {
+    func render(status: Status, message: String?, finishing: Bool, segments: [Segment], hideEnglish: Bool,
+                speakerNames: [String: String]) {
         let (text, color): (String, NSColor) = switch status {
         case .idle: ("Idle", .systemGray)
         case .starting: ("Starting…", .systemYellow)
@@ -131,13 +132,13 @@ final class Overlay: NSObject, NSWindowDelegate {
             return
         }
         prior.stringValue = visible.dropLast().suffix(priorCaptionCount)
-            .map { caption($0, limit: priorCaptionChars) }.joined(separator: "\n")
-        current.stringValue = caption(last, limit: currentCaptionChars) + (last.final ? "" : " …")
+            .map { caption($0, limit: priorCaptionChars, names: speakerNames) }.joined(separator: "\n")
+        current.stringValue = caption(last, limit: currentCaptionChars, names: speakerNames) + (last.final ? "" : " …")
     }
 
-    private func caption(_ s: Segment, limit: Int) -> String {
+    private func caption(_ s: Segment, limit: Int, names: [String: String]) -> String {
         var text = s.english.trimmingCharacters(in: .whitespacesAndNewlines)
-        if let speaker = s.speaker, !speaker.isEmpty { text = "\(speaker): \(text)" }
+        if let speaker = s.speaker, !speaker.isEmpty { text = "\(names[speaker] ?? speaker): \(text)" }
         return text.count > limit ? "…" + text.suffix(limit) : text
     }
 

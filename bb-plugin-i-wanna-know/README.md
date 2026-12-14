@@ -6,7 +6,7 @@ The helper launches idle with no arguments when BB loads the plugin. Select a la
 
 The default bilingual view puts the English translation above the original. **Hide English-only speech** is on by default and filters rows whose source language is English. Search matches source text and translations. Bookmarks last for the current session. **Copy** and **Export** use the selected caption view and include finalized rows from the current transcript. Available formats are Markdown, plain text, JSON, SRT, and WebVTT.
 
-The BB process keeps up to 1,000 segments and 128 Ki UTF-16 code units of serialized segment data in memory. Closing or reloading the plugin drops that state. The plugin stores no transcript on disk. Copy and Export are explicit actions.
+The BB process keeps up to 1,000 segments and 128 Ki UTF-16 code units of serialized segment data in memory. Closing or reloading the plugin drops that state. Click a speaker to set a session name or restore its numbered label. Save, Copy and Export include those names. After stopping, **Save full transcript** writes all retained, finalized bilingual captions (including hidden English) to a new owner-only Markdown file in `~/I wanna know/Transcripts` on the BB server. **Save partial transcript** indicates that earlier captions or unfinished drafts are missing. Nothing is saved automatically.
 
 ## Native helper path
 

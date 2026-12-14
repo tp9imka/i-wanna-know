@@ -201,7 +201,7 @@ def run_bench(args: argparse.Namespace) -> dict:
 
     try:
         proc = subprocess.Popen(
-            [str(engine), "--language", args.language],
+            [str(engine), "--language", args.language] + (["--speakers"] if args.speakers else []),
             cwd=repo_root,
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
@@ -282,6 +282,7 @@ def run_bench(args: argparse.Namespace) -> dict:
         "ok": failure is None,
         "engine": str(engine),
         "language": args.language,
+        "speakers": args.speakers,
         "mode": "fast" if args.fast else "realtime",
         "audioSeconds": round(audio_seconds, 3),
         "warmupMs": (
@@ -341,6 +342,7 @@ def _feed(wav_path: Path, proc: subprocess.Popen, feed_start: float, fast: bool)
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Replay a WAV through ./engine/run and benchmark it.")
     parser.add_argument("wav", help="mono 16 kHz PCM16 WAV file")
+    parser.add_argument("--speakers", action="store_true", help="Enable speaker detection")
     parser.add_argument("--language", default="auto", help="language code passed to the engine (default: auto)")
     parser.add_argument("--fast", action="store_true", help="feed as fast as possible instead of realtime")
     parser.add_argument(

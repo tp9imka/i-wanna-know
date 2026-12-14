@@ -12,3 +12,7 @@ native/build/
 *.aiff
 *.pcm
 *.log
+
+engine/turns/.build/
+engine/turns/.swiftpm/
+engine/.bin/

@@ -1,5 +1,5 @@
-import { captionLines, visibleSegments, type CaptionView } from "./captions.ts";
-import { languageName, type Segment } from "./protocol.ts";
+import { captionLines, speakerLabel, visibleSegments, type CaptionView } from "./captions.ts";
+import { languageName, type Segment, type SpeakerNames } from "./protocol.ts";
 
 export const formats = { md: "Markdown", txt: "Plain text", json: "JSON", srt: "SRT", vtt: "WebVTT" };
 export type Format = keyof typeof formats;
@@ -16,8 +16,11 @@ export function timecode(ms: number, precision: "s" | "ms" = "s") {
 const markdown = (text: string) => text.replace(/[\\`*_{}\[\]<>()#+.!|~>-]/g, "\\$&");
 const caption = (text: string) => text.replace(/[\r\n]+/g, "\n").replace(/[&<>]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;" })[c] ?? c).trim();
 
-export function exportTranscript(format: Format, segments: readonly Segment[], hideEnglish: boolean, view: CaptionView = "bilingual"): string {
-  const rows = visibleSegments(segments, hideEnglish).filter((row) => row.final && captionLines(row, view).some(({ text }) => text.trim())).sort((a, b) => a.startMs - b.startMs);
+export function exportTranscript(format: Format, segments: readonly Segment[], hideEnglish: boolean, view: CaptionView = "bilingual", names: SpeakerNames = {}): string {
+  const rows = visibleSegments(segments, hideEnglish).map((row) => {
+    const speaker = speakerLabel(row, names);
+    return speaker === row.speaker ? row : { ...row, speaker, speakerId: row.speaker };
+  }).filter((row) => row.final && captionLines(row, view).some(({ text }) => text.trim())).sort((a, b) => a.startMs - b.startMs);
   if (format === "json") {
     return JSON.stringify(rows.map(({ english, original, ...row }) => ({
       ...row, ...(view !== "original" ? { english } : {}), ...(view !== "english" ? { original } : {}),

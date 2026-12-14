@@ -18,12 +18,33 @@ const optionsSchema = z.object({
 
 export type Options = z.infer<typeof optionsSchema>;
 export const defaults: Options = { language: "auto", hideEnglish: true, speakers: false };
+export const MAX_SPEAKER_ID = 96;
+export const MAX_SPEAKER_NAME = 48;
+export const MAX_NAMED_SPEAKERS = 32;
+export type SpeakerNames = Record<string, string>;
+
 export const cmdSchema = z.union([
   optionsSchema.partial().extend({ cmd: z.enum(["start", "configure"]) }).strict(),
   z.object({ cmd: z.enum(["stop", "pause", "resume", "clear", "toggleOverlay"]) }).strict(),
+  // An empty name restores the original label. The generation rejects edits made against an older transcript.
+  z.object({
+    cmd: z.literal("renameSpeaker"),
+    speaker: z.string().min(1).max(MAX_SPEAKER_ID),
+    name: z.string().max(4 * MAX_SPEAKER_NAME),
+    generation: z.number().int().nonnegative(),
+  }).strict(),
 ]);
 export type Command = z.infer<typeof cmdSchema>;
-export type WireCommand = Command | { cmd: "quit" };
+// epoch counts the helper's clear events since launch, so names never cross into a newer session.
+export type WireCommand = Exclude<Command, { cmd: "renameSpeaker" }> | { cmd: "quit" } |
+  { cmd: "speakerNames"; epoch: number; names: SpeakerNames };
+
+/** Returns the cleaned name, "" to restore the original, or null when it is too long. */
+export function cleanSpeakerName(raw: string): string | null {
+  // Control and bidi override characters would break exports or spoof the text around the name.
+  const name = raw.replace(/[\p{Cc}\u202A-\u202E\u2066-\u2069]+/gu, " ").replace(/\s+/g, " ").trim();
+  return name.length > MAX_SPEAKER_NAME ? null : name;
+}
 
 const statusSchema = z.enum(["idle", "starting", "listening", "paused", "stopped", "error"]);
 const stateSchema = z.object({ status: statusSchema, finishing: z.boolean().optional(), message: z.string().max(1024).optional() });
@@ -37,7 +58,7 @@ const segmentSchema = z.object({
   original: z.string().max(8192),
   english: z.string().max(8192),
   final: z.boolean(),
-  speaker: z.string().max(96).optional(),
+  speaker: z.string().max(MAX_SPEAKER_ID).optional(),
 }).refine(({ startMs, endMs }) => startMs <= endMs);
 
 export type Segment = z.infer<typeof segmentSchema>;
@@ -57,6 +78,7 @@ export const snapshotSchema = stateSchema.extend({
   options: optionsSchema,
   generation: z.number(),
   omitted: z.boolean(),
+  speakerNames: z.record(z.string().max(MAX_SPEAKER_ID), z.string().max(MAX_SPEAKER_NAME)),
 });
 export type Snapshot = z.infer<typeof snapshotSchema>;
 

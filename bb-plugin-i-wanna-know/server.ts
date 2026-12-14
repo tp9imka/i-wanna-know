@@ -1,3 +1,4 @@
+import { saveTranscript } from "./src/archive.ts";
 import { basename, dirname, isAbsolute, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import type { BbPluginApi } from "@get-bb/plugin-sdk";
@@ -33,6 +34,7 @@ export default async function plugin(bb: BbPluginApi) {
   bb.rpc.register(rpcContract, {
     snapshot: async () => interpreter.snapshot(),
     command: async (command) => interpreter.command(command),
+    saveTranscript: async ({ generation }) => saveTranscript(interpreter.snapshot(), generation),
     reconnect: async () => interpreter.launch(),
   }, { experimental_discoverable: false });
   bb.onDispose(() => interpreter.dispose());
